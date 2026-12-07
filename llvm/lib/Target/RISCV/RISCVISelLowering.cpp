@@ -144,6 +144,8 @@ RISCVTargetLowering::RISCVTargetLowering(const TargetMachine &TM,
     // register view. This also retains the ordinary scalar alignment handling.
     for (MVT VT : {MVT::v4i8, MVT::v2i16}) {
       setOperationAction(ISD::SPLAT_VECTOR, VT, Legal);
+      if (Subtarget.hasGPR32VCmp())
+        setOperationAction(ISD::SETCC, VT, Legal);
       setOperationAction(ISD::ADD, VT, Subtarget.hasGPR32VAdd() ? Legal : Expand);
       setOperationAction(ISD::SUB, VT, Subtarget.hasGPR32VSub() ? Legal : Expand);
       // Only the generated packed arithmetic is selected directly. All other
@@ -155,7 +157,8 @@ RISCVTargetLowering::RISCVTargetLowering(const TargetMachine &TM,
                            ISD::SIGN_EXTEND, ISD::ZERO_EXTEND, ISD::ANY_EXTEND,
                            ISD::TRUNCATE, ISD::CONCAT_VECTORS,
                            ISD::EXTRACT_SUBVECTOR, ISD::INSERT_SUBVECTOR})
-        setOperationAction(Opc, VT, Expand);
+        if (Opc != ISD::SETCC || !Subtarget.hasGPR32VCmp())
+          setOperationAction(Opc, VT, Expand);
       for (unsigned Opc : {ISD::AND, ISD::OR, ISD::XOR}) {
         setOperationAction(Opc, VT, Promote);
         AddPromotedToType(Opc, VT, MVT::i32);
@@ -440,6 +443,11 @@ RISCVTargetLowering::RISCVTargetLowering(const TargetMachine &TM,
     setOperationAction({ISD::ROTL, ISD::ROTR}, XLenVT, Expand);
   }
 
+  // Keep the rotate node available for generated RV32 register-rotate rules.
+  // Other widths and rotate-left still use the baseline expansion policy.
+  if (!Subtarget.is64Bit() && Subtarget.hasSeal5Rotate32())
+    setOperationAction(ISD::ROTR, MVT::i32, Legal);
+
   if (Subtarget.hasStdExtP())
     setOperationAction({ISD::FSHL, ISD::FSHR}, XLenVT, Legal);
 
@@ -458,7 +466,8 @@ RISCVTargetLowering::RISCVTargetLowering(const TargetMachine &TM,
   }
 
   if (Subtarget.hasStdExtZbb() ||
-      (Subtarget.hasVendorXCValu() && !Subtarget.is64Bit())) {
+      ((Subtarget.hasVendorXCValu() || Subtarget.hasSeal5MinMax32()) &&
+       !Subtarget.is64Bit())) {
     setOperationAction({ISD::SMIN, ISD::SMAX, ISD::UMIN, ISD::UMAX}, XLenVT,
                        Legal);
   }

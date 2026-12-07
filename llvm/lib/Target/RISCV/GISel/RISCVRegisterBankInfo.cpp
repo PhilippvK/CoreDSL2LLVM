@@ -248,7 +248,7 @@ RISCVRegisterBankInfo::getInstrMapping(const MachineInstr &MI) const {
       (Opc == TargetOpcode::G_BITCAST || Opc == TargetOpcode::G_ADD ||
        Opc == TargetOpcode::G_SUB || Opc == TargetOpcode::G_AND ||
        Opc == TargetOpcode::G_OR || Opc == TargetOpcode::G_XOR ||
-       Opc == TargetOpcode::G_SPLAT_VECTOR)) {
+       Opc == TargetOpcode::G_SPLAT_VECTOR || Opc == TargetOpcode::G_ICMP)) {
     bool HasPackedOperand = false;
     for (const MachineOperand &MO : MI.operands()) {
       if (!MO.isReg() || !MO.getReg().isVirtual())
@@ -257,9 +257,13 @@ RISCVRegisterBankInfo::getInstrMapping(const MachineInstr &MI) const {
       HasPackedOperand |= Ty == LLT::fixed_vector(4, 8) ||
                           Ty == LLT::fixed_vector(2, 16);
     }
-    if (HasPackedOperand)
-      return getInstructionMapping(DefaultMappingID, 1, GPRValueMapping,
-                                   NumOperands);
+    if (HasPackedOperand) {
+      SmallVector<const ValueMapping *, 4> Mappings;
+      for (const auto &MO : MI.operands())
+        Mappings.push_back(MO.isReg() ? GPRValueMapping : nullptr);
+      return getInstructionMapping(DefaultMappingID, 1,
+                                   getOperandsMapping(Mappings), NumOperands);
+    }
   }
 
   switch (Opc) {

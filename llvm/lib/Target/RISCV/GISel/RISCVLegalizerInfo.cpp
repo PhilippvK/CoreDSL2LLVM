@@ -141,6 +141,15 @@ RISCVLegalizerInfo::RISCVLegalizerInfo(const RISCVSubtarget &ST)
 
   auto PtrVecTys = {nxv1p0, nxv2p0, nxv4p0, nxv8p0, nxv16p0};
 
+  auto PackedCompare = [&ST](unsigned Idx) -> LegalityPredicate {
+    return [Idx, &ST](const LegalityQuery &Q) {
+      return ST.hasGPR32VCmp() && ST.hasGPR32V() && !ST.is64Bit() &&
+             !ST.hasVInstructions() &&
+             (Q.Types[Idx] == LLT::fixed_vector(4, 8) ||
+              Q.Types[Idx] == LLT::fixed_vector(2, 16));
+    };
+  };
+
   auto PackedFallback = [&ST](unsigned Idx) -> LegalityPredicate {
     return [Idx, &ST](const LegalityQuery &Q) {
       return ST.hasGPR32V() && !ST.is64Bit() && !ST.hasVInstructions() &&
@@ -192,6 +201,10 @@ RISCVLegalizerInfo::RISCVLegalizerInfo(const RISCVSubtarget &ST)
               .clampScalar(0, sXLen, sXLen);
 
   getActionDefinitionsBuilder({G_ZEXT, G_SEXT, G_ANYEXT})
+      .customIf(all(PackedCompare(0), LegalityPredicate([](const LegalityQuery &Q) {
+        return Q.Opcode == G_SEXT && Q.Types[1].isVector() &&
+               Q.Types[1].getScalarSizeInBits() == 1;
+      })))
       .legalFor({{s32, s16}})
       .legalFor(ST.is64Bit(), {{s64, s16}, {s64, s32}})
       .legalIf(all(typeIsLegalIntOrFPVec(0, IntOrFPVecTys, ST),
@@ -225,13 +238,19 @@ RISCVLegalizerInfo::RISCVLegalizerInfo(const RISCVSubtarget &ST)
         .clampScalar(BigTyIdx, sXLen, sXLen);
   }
 
-  getActionDefinitionsBuilder({G_FSHL, G_FSHR}).lower();
-
-  getActionDefinitionsBuilder({G_ROTR, G_ROTL})
-      .legalFor(ST.hasStdExtZbb() || ST.hasStdExtZbkb(), {{sXLen, sXLen}})
-      .customFor(ST.is64Bit() && (ST.hasStdExtZbb() || ST.hasStdExtZbkb()),
-                 {{s32, s32}})
+  getActionDefinitionsBuilder(G_FSHL).lower();
+  getActionDefinitionsBuilder(G_FSHR)
+      .customFor(!ST.is64Bit() && ST.hasSeal5Rotate32(), {{s32, s32}})
       .lower();
+
+  for (unsigned Opc : {G_ROTR, G_ROTL})
+    getActionDefinitionsBuilder(Opc)
+        .legalFor(ST.hasStdExtZbb() || ST.hasStdExtZbkb() ||
+                      (Opc == G_ROTR && !ST.is64Bit() && ST.hasSeal5Rotate32()),
+                  {{sXLen, sXLen}})
+        .customFor(ST.is64Bit() && (ST.hasStdExtZbb() || ST.hasStdExtZbkb()),
+                   {{s32, s32}})
+        .lower();
 
   getActionDefinitionsBuilder(G_BITREVERSE).maxScalar(0, sXLen).lower();
 
@@ -303,6 +322,10 @@ RISCVLegalizerInfo::RISCVLegalizerInfo(const RISCVSubtarget &ST)
       .clampScalar(0, s32, sXLen);
 
   getActionDefinitionsBuilder(G_ICMP)
+      .legalIf(all(PackedCompare(1), LegalityPredicate([](const LegalityQuery &Q) {
+        return Q.Types[0] == Q.Types[1];
+      })))
+      .customIf(PackedCompare(1))
       .legalFor({{sXLen, sXLen}, {sXLen, p0}})
       .legalIf(all(typeIsLegalBoolVec(0, BoolVecTys, ST),
                    typeIsLegalIntOrFPVec(1, IntOrFPVecTys, ST)))
@@ -568,7 +591,9 @@ RISCVLegalizerInfo::RISCVLegalizerInfo(const RISCVSubtarget &ST)
       .lower();
 
   getActionDefinitionsBuilder({G_UMAX, G_UMIN, G_SMAX, G_SMIN})
-      .legalFor(ST.hasStdExtZbb() || ST.hasVendorXCValu(), {sXLen})
+      .legalFor(ST.hasStdExtZbb() || ST.hasVendorXCValu() ||
+                    (!ST.is64Bit() && ST.hasSeal5MinMax32()),
+                {sXLen})
       .scalarizeIf(PackedFallback(0), 0)
       .minScalar(ST.hasStdExtZbb(), 0, sXLen)
       .lower();
@@ -1491,6 +1516,50 @@ bool RISCVLegalizerInfo::legalizeCustom(
   MachineIRBuilder &MIRBuilder = Helper.MIRBuilder;
   MachineRegisterInfo &MRI = *MIRBuilder.getMRI();
   MachineFunction &MF = *MI.getParent()->getParent();
+  const auto &ST = MF.getSubtarget<RISCVSubtarget>();
+  auto IsPacked = [](LLT Ty) {
+    return Ty == LLT::fixed_vector(4, 8) || Ty == LLT::fixed_vector(2, 16);
+  };
+  if (ST.hasGPR32VCmp() && ST.hasGPR32V() && !ST.is64Bit() &&
+      !ST.hasVInstructions()) {
+    if (MI.getOpcode() == TargetOpcode::G_SEXT &&
+        IsPacked(MRI.getType(MI.getOperand(0).getReg()))) {
+      auto *Cmp = getDefIgnoringCopies(MI.getOperand(1).getReg(), MRI);
+      if (Cmp && Cmp->getOpcode() == TargetOpcode::G_ICMP &&
+          MRI.getType(Cmp->getOperand(2).getReg()) ==
+              MRI.getType(MI.getOperand(0).getReg())) {
+        MIRBuilder.buildICmp(static_cast<CmpInst::Predicate>(Cmp->getOperand(1).getPredicate()),
+                             MI.getOperand(0).getReg(), Cmp->getOperand(2).getReg(),
+                             Cmp->getOperand(3).getReg());
+        MI.eraseFromParent();
+        return true;
+      }
+      return Helper.fewerElementsVector(MI, 0,
+                 LLT::scalar(MRI.getType(MI.getOperand(0).getReg()).getScalarSizeInBits())) ==
+             LegalizerHelper::Legalized;
+    }
+    if (MI.getOpcode() == TargetOpcode::G_ICMP &&
+        IsPacked(MRI.getType(MI.getOperand(2).getReg()))) {
+      Register Mask = MI.getOperand(0).getReg();
+      LLT Ty = MRI.getType(MI.getOperand(2).getReg());
+      SmallVector<MachineInstr *, 4> Extensions;
+      for (auto &Use : MRI.use_nodbg_instructions(Mask)) {
+        if (Use.getOpcode() != TargetOpcode::G_SEXT ||
+            MRI.getType(Use.getOperand(0).getReg()) != Ty)
+          return Helper.fewerElementsVector(MI, 1, Ty.getElementType()) ==
+                 LegalizerHelper::Legalized;
+        Extensions.push_back(&Use);
+      }
+      for (auto *Ext : Extensions) {
+        MIRBuilder.buildICmp(static_cast<CmpInst::Predicate>(MI.getOperand(1).getPredicate()),
+                             Ext->getOperand(0).getReg(), MI.getOperand(2).getReg(),
+                             MI.getOperand(3).getReg());
+        Ext->eraseFromParent();
+      }
+      MI.eraseFromParent();
+      return true;
+    }
+  }
   if (MI.getOpcode() == TargetOpcode::G_SHUFFLE_VECTOR) {
     SmallVector<Register, 16> Inputs, Outputs;
     LLT EltTy = MRI.getType(MI.getOperand(1).getReg()).getElementType();
@@ -1592,6 +1661,16 @@ bool RISCVLegalizerInfo::legalizeCustom(
     MO.setReg(DstALU);
 
     Helper.Observer.changedInstr(MI);
+    return true;
+  }
+  case TargetOpcode::G_FSHR: {
+    auto [Dst, X, Y, Amt] = MI.getFirst4Regs();
+    if (X != Y)
+      return Helper.lowerFunnelShiftAsShifts(MI) == LegalizerHelper::Legalized;
+    // At -O0 the optional combiner does not turn a same-input funnel shift
+    // into a rotate. Preserve that opportunity during legalization as well.
+    MIRBuilder.buildRotateRight(Dst, X, Amt);
+    MI.eraseFromParent();
     return true;
   }
   case TargetOpcode::G_SEXT_INREG: {

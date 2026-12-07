@@ -1,0 +1,30 @@
+// REQUIRES: riscv-registered-target
+// RUN: not pattern-gen %s -o %t.td --mattr=+m,+gpr32v --skip-formats > %t.log 2>&1
+// RUN: FileCheck %s --check-prefix=ERROR --input-file=%t.log
+// RUN: FileCheck %s --check-prefix=TD --input-file=%t.td
+// Reject mixed scalar/vector bitwise trees after a non-register bitcast is erased.
+// ERROR: Pattern Generation failed for implSEAL5_CV_AND_SC_B: format
+// TD: let Predicates
+// TD-NOT: def : Pat<
+
+InstructionSet XCoreVSimd {
+    instructions {
+        SEAL5_CV_AND_SC_B [[has_side_effects]] [[llvm_instr="SEAL5_CV_AND_SC_B"]] {
+            operands: {
+                unsigned<5> rd [[is_reg]] [[out]];
+                unsigned<5> rs1 [[is_reg]] [[in]];
+                unsigned<5> rs2 [[is_reg]] [[in]];
+            }
+            encoding: 5'b01101 :: 1'b0 :: 1'b0 :: rs2[4:0] :: rs1[4:0] :: 3'b101 :: rd[4:0] :: 7'b1111011;
+            assembly: {"seal5.cv.and.sc.b", "{name(rd)}, {name(rs1)}, {name(rs2)}"};
+            behavior: {
+                {
+                    X[rd][(7):(0)] = ((X[rs1][(7):(0)]) & (X[rs2][(7):(0)]));
+                    X[rd][(15):(8)] = ((X[rs1][(15):(8)]) & (X[rs2][(7):(0)]));
+                    X[rd][(23):(16)] = ((X[rs1][(23):(16)]) & (X[rs2][(7):(0)]));
+                    X[rd][(31):(24)] = ((X[rs1][(31):(24)]) & (X[rs2][(7):(0)]));
+                }
+            }
+        }
+    }
+}

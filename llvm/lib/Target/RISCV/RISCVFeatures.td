@@ -1044,6 +1044,17 @@ def HasGPR32V
    : Predicate<"Subtarget->hasGPR32V()">,
      AssemblerPredicate<(any_of FeatureGPR32V),
                         "'GPR32V' (Packed SIMD in 32-bit integer registers)">;
+def FeatureGPR32VCmp : SubtargetFeature<"gpr32v-cmp", "HasGPR32VCmp", "true",
+    "Enable packed byte and halfword integer comparisons", [FeatureGPR32V]>;
+
+// Register rotate supplied by generated RV32 instruction patterns.
+def FeatureSeal5Rotate32 : SubtargetFeature<"seal5-rotate32", "HasSeal5Rotate32",
+                                           "true", "Generated 32-bit rotate-right">;
+
+// Scalar min/max supplied by generated RV32 instruction patterns.
+def FeatureSeal5MinMax32 : SubtargetFeature<"seal5-minmax32", "HasSeal5MinMax32",
+                                           "true", "Generated 32-bit min/max">;
+
 // Representation is independent of the operations present in a generated ISA.
 def FeatureGPR32VAdd : SubtargetFeature<"gpr32v-add", "HasGPR32VAdd", "true",
                                       "Packed byte/halfword addition">;

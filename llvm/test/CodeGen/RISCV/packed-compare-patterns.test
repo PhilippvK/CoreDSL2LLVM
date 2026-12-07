@@ -1,0 +1,107 @@
+// REQUIRES: riscv-registered-target
+// RUN: pattern-gen %s -o %t.td --mattr=+m,+gpr32v --skip-formats
+// RUN: FileCheck %s --check-prefix=TD --input-file=%t.td
+// RUN: FileCheck %s --check-prefix=IR --input-file=%t.ll
+// Packed signed/unsigned comparisons retain vector masks and both operand orders.
+
+// TD: def SEAL5_CV_CMPLT_H_
+// TD: SETLT
+// TD: (SEAL5_CV_CMPLT_H_
+// TD: (setcc (v2i16 GPR32V2:$rs2), (v2i16 GPR32V2:$rs1), SETGT)
+// TD-NEXT: {{.*}}(SEAL5_CV_CMPLT_H_
+// IR-LABEL: define void @implSEAL5_CV_CMPLT_H(
+// IR: icmp slt <2 x i16>
+// IR: sext <2 x i1>
+// TD: def SEAL5_CV_CMPLTU_B_
+// TD: SETULT
+// TD: (SEAL5_CV_CMPLTU_B_
+// TD: (setcc (v4i8 GPR32V4:$rs2), (v4i8 GPR32V4:$rs1), SETUGT)
+// TD-NEXT: {{.*}}(SEAL5_CV_CMPLTU_B_
+// IR-LABEL: define void @implSEAL5_CV_CMPLTU_B(
+// IR: icmp ult <4 x i8>
+// IR: sext <4 x i1>
+// TD: def SEAL5_CV_CMPLT_SC_H_
+// TD: SETLT
+// TD: (SEAL5_CV_CMPLT_SC_H_
+// TD: SETGT
+// TD-NEXT: {{.*}}(SEAL5_CV_CMPLT_SC_H_
+// IR-LABEL: define void @implSEAL5_CV_CMPLT_SC_H(
+// IR: icmp slt <2 x i16>
+// IR: sext <2 x i1>
+// TD: def SEAL5_CV_CMPLTU_SCI_B_
+// TD: SETULT
+// TD: (SEAL5_CV_CMPLTU_SCI_B_
+// TD: SETUGT
+// TD-NEXT: {{.*}}(SEAL5_CV_CMPLTU_SCI_B_
+// IR-LABEL: define void @implSEAL5_CV_CMPLTU_SCI_B(
+// IR: icmp ult <4 x i8>
+// IR: sext <4 x i1>
+
+InstructionSet PortRegression {
+    instructions {
+SEAL5_CV_CMPLT_H [[has_side_effects]] [[llvm_instr="SEAL5_CV_CMPLT_H"]] {
+            operands: {
+                unsigned<5> rd [[is_reg]] [[out]];
+                unsigned<5> rs1 [[is_reg]] [[in]];
+                unsigned<5> rs2 [[is_reg]] [[in]];
+            }
+            encoding: 5'b00100 :: 1'b1 :: 1'b0 :: rs2[4:0] :: rs1[4:0] :: 3'b000 :: rd[4:0] :: 7'b1111011;
+            assembly: {"seal5.cv.cmplt.h", "{name(rd)}, {name(rs1)}, {name(rs2)}"};
+            behavior: {
+                {
+                    X[rd][(15):(0)] = (unsigned<16>)((signed<1>)(((signed<16>)(X[rs1][(15):(0)])) < ((signed<16>)(X[rs2][(15):(0)]))));
+                    X[rd][(31):(16)] = (unsigned<16>)((signed<1>)(((signed<16>)(X[rs1][(31):(16)])) < ((signed<16>)(X[rs2][(31):(16)]))));
+                }
+            }
+        }
+SEAL5_CV_CMPLTU_B [[has_side_effects]] [[llvm_instr="SEAL5_CV_CMPLTU_B"]] {
+            operands: {
+                unsigned<5> rd [[is_reg]] [[out]];
+                unsigned<5> rs1 [[is_reg]] [[in]];
+                unsigned<5> rs2 [[is_reg]] [[in]];
+            }
+            encoding: 5'b01000 :: 1'b1 :: 1'b0 :: rs2[4:0] :: rs1[4:0] :: 3'b001 :: rd[4:0] :: 7'b1111011;
+            assembly: {"seal5.cv.cmpltu.b", "{name(rd)}, {name(rs1)}, {name(rs2)}"};
+            behavior: {
+                {
+                    X[rd][(7):(0)] = (unsigned<8>)((signed<1>)(((unsigned<8>)(X[rs1][(7):(0)])) < ((unsigned<8>)(X[rs2][(7):(0)]))));
+                    X[rd][(15):(8)] = (unsigned<8>)((signed<1>)(((unsigned<8>)(X[rs1][(15):(8)])) < ((unsigned<8>)(X[rs2][(15):(8)]))));
+                    X[rd][(23):(16)] = (unsigned<8>)((signed<1>)(((unsigned<8>)(X[rs1][(23):(16)])) < ((unsigned<8>)(X[rs2][(23):(16)]))));
+                    X[rd][(31):(24)] = (unsigned<8>)((signed<1>)(((unsigned<8>)(X[rs1][(31):(24)])) < ((unsigned<8>)(X[rs2][(31):(24)]))));
+                }
+            }
+        }
+SEAL5_CV_CMPLT_SC_H [[has_side_effects]] [[llvm_instr="SEAL5_CV_CMPLT_SC_H"]] {
+            operands: {
+                unsigned<5> rd [[is_reg]] [[out]];
+                unsigned<5> rs1 [[is_reg]] [[in]];
+                unsigned<5> rs2 [[is_reg]] [[in]];
+            }
+            encoding: 5'b00100 :: 1'b1 :: 1'b0 :: rs2[4:0] :: rs1[4:0] :: 3'b100 :: rd[4:0] :: 7'b1111011;
+            assembly: {"seal5.cv.cmplt.sc.h", "{name(rd)}, {name(rs1)}, {name(rs2)}"};
+            behavior: {
+                {
+                    X[rd][(15):(0)] = (unsigned<16>)((signed<1>)(((signed<16>)(X[rs1][(15):(0)])) < ((signed<16>)(X[rs2][(15):(0)]))));
+                    X[rd][(31):(16)] = (unsigned<16>)((signed<1>)(((signed<16>)(X[rs1][(31):(16)])) < ((signed<16>)(X[rs2][(15):(0)]))));
+                }
+            }
+        }
+SEAL5_CV_CMPLTU_SCI_B [[has_side_effects]] [[llvm_instr="SEAL5_CV_CMPLTU_SCI_B"]] {
+            operands: {
+                unsigned<5> rd [[is_reg]] [[out]];
+                unsigned<5> rs1 [[is_reg]] [[in]];
+                unsigned<6> Imm6 [[is_imm]] [[in]] [[llvm_type=seal5_uimm6]];
+            }
+            encoding: 5'b01000 :: 1'b1 :: Imm6[0:0] :: Imm6[5:1] :: rs1[4:0] :: 3'b111 :: rd[4:0] :: 7'b1111011;
+            assembly: {"seal5.cv.cmpltu.sci.b", "{name(rd)}, {name(rs1)}, {Imm6}"};
+            behavior: {
+                {
+                    X[rd][(7):(0)] = (unsigned<8>)((signed<1>)(((unsigned<8>)(X[rs1][(7):(0)])) < ((unsigned<8>)((unsigned<8>)(Imm6)))));
+                    X[rd][(15):(8)] = (unsigned<8>)((signed<1>)(((unsigned<8>)(X[rs1][(15):(8)])) < ((unsigned<8>)((unsigned<8>)(Imm6)))));
+                    X[rd][(23):(16)] = (unsigned<8>)((signed<1>)(((unsigned<8>)(X[rs1][(23):(16)])) < ((unsigned<8>)((unsigned<8>)(Imm6)))));
+                    X[rd][(31):(24)] = (unsigned<8>)((signed<1>)(((unsigned<8>)(X[rs1][(31):(24)])) < ((unsigned<8>)((unsigned<8>)(Imm6)))));
+                }
+            }
+        }
+    }
+}
