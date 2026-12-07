@@ -635,6 +635,10 @@ struct UnopNode : public PatternNode {
 
     std::string TypeStr = lltToString(Type);
 
+    if (Op == TargetOpcode::G_SPLAT_VECTOR)
+      return "(" + TypeStr + " (splat_vector (" + lltToString(Operand->Type) +
+             " " + Operand->patternString() + ")))";
+
     // ignore bitcast ops for now
     if ((Op == TargetOpcode::G_BITCAST) ||
         (Op == TargetOpcode::G_CONSTANT_FOLD_BARRIER))
@@ -1161,6 +1165,7 @@ static PatternOrError traverse(MachineRegisterInfo &MRI, MachineInstr &Cur) {
     return std::make_pair(SUCCESS, std::move(Node));
   }
   case TargetOpcode::G_CONSTANT_FOLD_BARRIER:
+  case TargetOpcode::G_SPLAT_VECTOR:
   case TargetOpcode::G_ANYEXT:
   case TargetOpcode::G_SEXT:
   case TargetOpcode::G_ZEXT:
