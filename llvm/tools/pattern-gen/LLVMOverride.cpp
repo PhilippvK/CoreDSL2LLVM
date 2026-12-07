@@ -9,6 +9,7 @@ more aggressively directly.
 #include "../lib/Target/RISCV/RISCVTargetMachine.h"
 #include "../lib/Target/RISCV/RISCVMachineScheduler.h"
 #include "PatternGen.hpp"
+#include "PackedLaneStores.h"
 #include "llvm/Analysis/CGSCCPassManager.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
@@ -491,6 +492,22 @@ void optimizeModule(llvm::TargetMachine *Machine, llvm::Module *Mod,
 
   // Optimize the IR!
   MPM.run(*Mod, MAM);
+
+  SmallVector<StringRef, 16> Features;
+  Machine->getTargetFeatureString().split(Features, ',');
+  bool Packed = false;
+  for (StringRef Feature : Features) {
+    if (Feature == "+gpr32v")
+      Packed = true;
+    if (Feature == "-gpr32v")
+      Packed = false;
+  }
+  if (Packed && Machine->getTargetTriple().isRISCV32() &&
+      combinePackedHalfwordStores(*Mod)) {
+    MAM.invalidate(*Mod, PreservedAnalyses::none());
+    auto Cleanup = PB.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O3);
+    Cleanup.run(*Mod, MAM);
+  }
 }
 
 static void setOptions() {

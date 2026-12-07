@@ -51,6 +51,12 @@ void RISCVDAGToDAGISel::PreprocessISelDAG() {
     SDValue Result;
     switch (N->getOpcode()) {
     case ISD::SPLAT_VECTOR: {
+      // Packed GPR broadcasts use ordinary TableGen rules.
+      MVT PackedVT = N->getSimpleValueType(0);
+      if (Subtarget->hasGPR32V() && !Subtarget->is64Bit() &&
+          !Subtarget->hasVInstructions() &&
+          (PackedVT == MVT::v4i8 || PackedVT == MVT::v2i16))
+        break;
       if (Subtarget->enablePExtSIMDCodeGen())
         break;
       // Convert integer SPLAT_VECTOR to VMV_V_X_VL and floating-point

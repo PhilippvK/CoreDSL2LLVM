@@ -2434,4 +2434,15 @@ def : Pat<(v2i16 (bitconvert (i32 GPR:$src))),
 def : Pat<(i32 (bitconvert (v2i16 GPR32V2:$src))),
           (COPY_TO_REGCLASS GPR32V2:$src, GPR)>;
 }
+// Broadcasts which do not fold into a packed instruction use scalar shifts.
+let Predicates = [HasGPR32V, IsRV32] in {
+def : Pat<(v4i8 (splat_vector (i32 GPR:$src))),
+          (COPY_TO_REGCLASS
+            (OR (SLLI (ANDI GPR:$src, 255), 24),
+              (OR (SLLI (ANDI GPR:$src, 255), 16),
+                (OR (SLLI (ANDI GPR:$src, 255), 8), (ANDI GPR:$src, 255)))), GPR32V4)>;
+def : Pat<(v2i16 (splat_vector (i32 GPR:$src))),
+          (COPY_TO_REGCLASS (OR (SLLI GPR:$src, 16),
+                               (SRLI (SLLI GPR:$src, 16), 16)), GPR32V2)>;
+}
 // PATTERNGEN_GPR32V_BRIDGES_END

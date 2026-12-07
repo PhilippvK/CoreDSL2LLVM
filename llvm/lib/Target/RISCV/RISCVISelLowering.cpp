@@ -143,6 +143,7 @@ RISCVTargetLowering::RISCVTargetLowering(const TargetMachine &TM,
     // Memory still transfers one scalar word; the packed representation is a
     // register view. This also retains the ordinary scalar alignment handling.
     for (MVT VT : {MVT::v4i8, MVT::v2i16}) {
+      setOperationAction(ISD::SPLAT_VECTOR, VT, Legal);
       setOperationAction(ISD::ADD, VT, Subtarget.hasGPR32VAdd() ? Legal : Expand);
       setOperationAction(ISD::SUB, VT, Subtarget.hasGPR32VSub() ? Legal : Expand);
       // Only the generated packed arithmetic is selected directly. All other
@@ -7865,6 +7866,10 @@ SDValue RISCVTargetLowering::LowerOperation(SDValue Op,
       (Op.getValueType() == MVT::v4i8 || Op.getValueType() == MVT::v2i16)) {
     SDLoc DL(Op);
     unsigned Bits = Op.getValueType().getScalarSizeInBits();
+    if (SDValue Splat = cast<BuildVectorSDNode>(Op)->getSplatValue())
+      if (!Splat.isUndef())
+        return DAG.getNode(ISD::SPLAT_VECTOR, DL, Op.getValueType(),
+                           DAG.getAnyExtOrTrunc(Splat, DL, MVT::i32));
     SDValue Packed = DAG.getConstant(0, DL, MVT::i32);
     for (unsigned I = 0; I < Op.getNumOperands(); ++I) {
       SDValue Lane = Op.getOperand(I);

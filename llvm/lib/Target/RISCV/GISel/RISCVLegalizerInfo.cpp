@@ -390,6 +390,10 @@ RISCVLegalizerInfo::RISCVLegalizerInfo(const RISCVSubtarget &ST)
         // unmerge them and the artifact combiner removes the temporary vector.
         .legalIf(PackedFallback(0));
 
+    getActionDefinitionsBuilder(G_SPLAT_VECTOR)
+        .legalIf(all(typeInSet(0, XCVVecTys), typeIs(1, s32)))
+        .clampScalar(1, s32, s32);
+
     // Additional packed operations are enabled only as their selectors are tested.
   }
 
@@ -1519,6 +1523,20 @@ bool RISCVLegalizerInfo::legalizeCustom(
     LLT Ty = MRI.getType(Dst);
     unsigned Bits = Ty.getScalarSizeInBits();
     LLT WordTy = LLT::scalar(32);
+    // Preserve broadcasts so packed scalar forms can match the original word.
+    if (Ty == LLT::fixed_vector(4, 8) || Ty == LLT::fixed_vector(2, 16)) {
+      Register First = MI.getOperand(1).getReg();
+      bool Splat = true;
+      for (unsigned I = 2; I < MI.getNumOperands(); ++I)
+        Splat &= MI.getOperand(I).getReg() == First;
+      if (Splat) {
+        auto Scalar = MIRBuilder.buildAnyExtOrTrunc(WordTy, First);
+        MIRBuilder.buildInstr(TargetOpcode::G_SPLAT_VECTOR, {Dst},
+                              {Scalar.getReg(0)});
+        MI.eraseFromParent();
+        return true;
+      }
+    }
     auto Packed = MIRBuilder.buildConstant(WordTy, 0);
     for (unsigned I = 1; I < MI.getNumOperands(); ++I) {
       auto Lane = MIRBuilder.buildZExtOrTrunc(WordTy, MI.getOperand(I).getReg());

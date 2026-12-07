@@ -1,0 +1,11 @@
+# RUN: llc -mtriple=riscv32 -run-pass=none -verify-machineinstrs -filetype=null %s
+# REQUIRES: riscv-registered-target
+
+---
+name: fixed_splats
+body: |
+  bb.0:
+    %0:_(s32) = G_IMPLICIT_DEF
+    %1:_(<4 x s8>) = G_SPLAT_VECTOR %0
+    %2:_(<2 x s16>) = G_SPLAT_VECTOR %0
+...

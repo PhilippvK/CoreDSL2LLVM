@@ -1,0 +1,111 @@
+// REQUIRES: riscv-registered-target
+// RUN: pattern-gen %s -o %t.td --mattr=+m,+gpr32v --skip-formats
+// RUN: FileCheck %s --check-prefix=IR --input-file=%t.ll
+// RUN: FileCheck %s --check-prefix=TD --input-file=%t.td
+// Regression: the default SLP cost model leaves these two-lane broadcast
+// operations as separate stores. PatternGen must recover one packed result.
+// IR-LABEL: define void @implSEAL5_CV_ADD_SC_H(
+// IR: add <2 x i16>
+// IR-NOT: store i16
+// IR: store <2 x i16>
+// IR-NOT: store
+// IR: ret void
+// TD: def SEAL5_CV_ADD_SC_H_
+// TD: def : Pat<
+// TD-NEXT: {{.*}}(v2i16 (add {{.*}}splat_vector
+// TD-NEXT: {{.*}}(SEAL5_CV_ADD_SC_H_ GPR32V2:$rs1, GPR:$rs2)>;
+// IR-LABEL: define void @implSEAL5_CV_ADD_SCI_H(
+// IR: add <2 x i16>
+// IR-NOT: store i16
+// IR: store <2 x i16>
+// IR-NOT: store
+// IR: ret void
+// TD: def SEAL5_CV_ADD_SCI_H_
+// TD: def : Pat<
+// TD-NEXT: {{.*}}(v2i16 (add {{.*}}splat_vector
+// TD-NEXT: {{.*}}(SEAL5_CV_ADD_SCI_H_ GPR32V2:$rs1, seal5_simm6:$Imm6)>;
+// IR-LABEL: define void @implSEAL5_CV_SUB_SC_H(
+// IR: sub <2 x i16>
+// IR-NOT: store i16
+// IR: store <2 x i16>
+// IR-NOT: store
+// IR: ret void
+// TD: def SEAL5_CV_SUB_SC_H_
+// TD: def : Pat<
+// TD-NEXT: {{.*}}(v2i16 (sub {{.*}}splat_vector
+// TD-NEXT: {{.*}}(SEAL5_CV_SUB_SC_H_ GPR32V2:$rs1, GPR:$rs2)>;
+// IR-LABEL: define void @implSEAL5_CV_SUB_SCI_H(
+// IR: sub <2 x i16>
+// IR-NOT: store i16
+// IR: store <2 x i16>
+// IR-NOT: store
+// IR: ret void
+// TD: def SEAL5_CV_SUB_SCI_H_
+// TD: def : Pat<
+// TD-NEXT: {{.*}}(v2i16 (sub {{.*}}splat_vector
+// TD-NEXT: {{.*}}(SEAL5_CV_SUB_SCI_H_ GPR32V2:$rs1, seal5_simm6:$Imm6)>;
+
+InstructionSet BroadcastHalfwords {
+    instructions {
+        SEAL5_CV_ADD_SC_H [[has_side_effects]] [[llvm_instr="SEAL5_CV_ADD_SC_H"]] {
+            operands: {
+                unsigned<5> rd [[is_reg]] [[out]];
+                unsigned<5> rs1 [[is_reg]] [[in]];
+                unsigned<5> rs2 [[is_reg]] [[in]];
+            }
+            encoding: 5'b00000 :: 1'b0 :: 1'b0 :: rs2[4:0] :: rs1[4:0] :: 3'b100 :: rd[4:0] :: 7'b1111011;
+            assembly: {"seal5.cv.add.sc.h", "{name(rd)}, {name(rs1)}, {name(rs2)}"};
+            behavior: {
+                {
+                    X[rd][(15):(0)] = ((X[rs1][(15):(0)]) + (X[rs2][(15):(0)]))[(15):(0)];
+                    X[rd][(31):(16)] = ((X[rs1][(31):(16)]) + (X[rs2][(15):(0)]))[(15):(0)];
+                }
+            }
+        }
+        SEAL5_CV_ADD_SCI_H [[has_side_effects]] [[llvm_instr="SEAL5_CV_ADD_SCI_H"]] {
+            operands: {
+                unsigned<5> rd [[is_reg]] [[out]];
+                unsigned<5> rs1 [[is_reg]] [[in]];
+                signed<6> Imm6 [[is_imm]] [[in]] [[llvm_type=seal5_simm6]];
+            }
+            encoding: 5'b00000 :: 1'b0 :: Imm6[0:0] :: Imm6[5:1] :: rs1[4:0] :: 3'b110 :: rd[4:0] :: 7'b1111011;
+            assembly: {"seal5.cv.add.sci.h", "{name(rd)}, {name(rs1)}, {Imm6}"};
+            behavior: {
+                {
+                    X[rd][(15):(0)] = ((X[rs1][(15):(0)]) + ((unsigned<16>)((signed<6>)(Imm6))))[(15):(0)];
+                    X[rd][(31):(16)] = ((X[rs1][(31):(16)]) + ((unsigned<16>)((signed<6>)(Imm6))))[(15):(0)];
+                }
+            }
+        }
+        SEAL5_CV_SUB_SC_H [[has_side_effects]] [[llvm_instr="SEAL5_CV_SUB_SC_H"]] {
+            operands: {
+                unsigned<5> rd [[is_reg]] [[out]];
+                unsigned<5> rs1 [[is_reg]] [[in]];
+                unsigned<5> rs2 [[is_reg]] [[in]];
+            }
+            encoding: 5'b00001 :: 1'b0 :: 1'b0 :: rs2[4:0] :: rs1[4:0] :: 3'b100 :: rd[4:0] :: 7'b1111011;
+            assembly: {"seal5.cv.sub.sc.h", "{name(rd)}, {name(rs1)}, {name(rs2)}"};
+            behavior: {
+                {
+                    X[rd][(15):(0)] = ((X[rs1][(15):(0)]) - (X[rs2][(15):(0)]))[(15):(0)];
+                    X[rd][(31):(16)] = ((X[rs1][(31):(16)]) - (X[rs2][(15):(0)]))[(15):(0)];
+                }
+            }
+        }
+        SEAL5_CV_SUB_SCI_H [[has_side_effects]] [[llvm_instr="SEAL5_CV_SUB_SCI_H"]] {
+            operands: {
+                unsigned<5> rd [[is_reg]] [[out]];
+                unsigned<5> rs1 [[is_reg]] [[in]];
+                signed<6> Imm6 [[is_imm]] [[in]] [[llvm_type=seal5_simm6]];
+            }
+            encoding: 5'b00001 :: 1'b0 :: Imm6[0:0] :: Imm6[5:1] :: rs1[4:0] :: 3'b110 :: rd[4:0] :: 7'b1111011;
+            assembly: {"seal5.cv.sub.sci.h", "{name(rd)}, {name(rs1)}, {Imm6}"};
+            behavior: {
+                {
+                    X[rd][(15):(0)] = ((X[rs1][(15):(0)]) - ((unsigned<16>)((signed<6>)(Imm6))))[(15):(0)];
+                    X[rd][(31):(16)] = ((X[rs1][(31):(16)]) - ((unsigned<16>)((signed<6>)(Imm6))))[(15):(0)];
+                }
+            }
+        }
+    }
+}

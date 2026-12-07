@@ -247,7 +247,8 @@ RISCVRegisterBankInfo::getInstrMapping(const MachineInstr &MI) const {
   if (ST.hasGPR32V() && !ST.is64Bit() &&
       (Opc == TargetOpcode::G_BITCAST || Opc == TargetOpcode::G_ADD ||
        Opc == TargetOpcode::G_SUB || Opc == TargetOpcode::G_AND ||
-       Opc == TargetOpcode::G_OR || Opc == TargetOpcode::G_XOR)) {
+       Opc == TargetOpcode::G_OR || Opc == TargetOpcode::G_XOR ||
+       Opc == TargetOpcode::G_SPLAT_VECTOR)) {
     bool HasPackedOperand = false;
     for (const MachineOperand &MO : MI.operands()) {
       if (!MO.isReg() || !MO.getReg().isVirtual())
