@@ -27,6 +27,13 @@ def fold_fp_zero_store : GICombineRule<
          [{ return matchFoldFPZeroStore(*${root}, MRI, STI, ${matchinfo}); }]),
   (apply [{ applyFoldFPZeroStore(*${root}, MRI, B, STI, ${matchinfo}); }])>;
 
+def packed_lane_matchdata : GIDefMatchData<"PackedLaneCombine">;
+def packed_lane_combine : GICombineRule<
+  (defs root:$root, packed_lane_matchdata:$info),
+  (match (wip_match_opcode G_ASHR, G_LSHR):$root,
+         [{ return matchPackedLaneCombine(*${root}, MRI, *VT, STI, ${info}); }]),
+  (apply [{ applyPackedLaneCombine(*${root}, B, ${info}, Helper, MRI); }])>;
+
 // Post-legalization combines which are primarily optimizations.
 // TODO: Add more combines.
 def RISCVPostLegalizerCombiner
@@ -34,5 +41,5 @@ def RISCVPostLegalizerCombiner
                  [sub_to_add, combines_for_extload, redundant_and,
                   identity_combines, shift_immed_chain,
                   commute_constant_to_rhs, simplify_neg_minmax,
-                  fold_fp_zero_store]> {
+                  fold_fp_zero_store, packed_lane_combine]> {
 }

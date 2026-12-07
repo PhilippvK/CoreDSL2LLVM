@@ -1,0 +1,123 @@
+# REQUIRES: riscv-registered-target
+# RUN: llc -mtriple=riscv32 -mattr=+gpr32v -run-pass=riscv-postlegalizer-combiner -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=PACKED
+# RUN: llc -mtriple=riscv32 -run-pass=riscv-postlegalizer-combiner -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=BASE
+
+# PACKED-LABEL: name: signed_lane
+# PACKED: G_CONSTANT i32 8
+# PACKED: G_SHL %0, %1
+# PACKED-NEXT: {{.*}}G_ASHR
+# BASE-LABEL: name: signed_lane
+# BASE: G_LSHR
+# BASE: G_SHL
+# BASE: G_ASHR
+# PACKED-LABEL: name: unsigned_lane
+# PACKED: G_LSHR %0, %2
+# PACKED-NEXT: {{.*}}G_CONSTANT i32 255
+# PACKED-NEXT: {{.*}}G_AND
+# BASE-LABEL: name: unsigned_lane
+# BASE: G_CONSTANT i32 65535
+# BASE: G_AND
+# BASE-NEXT: {{.*}}G_LSHR
+# PACKED-LABEL: name: unsafe_extract
+# PACKED: G_LSHR %0, %1
+# PACKED-NEXT: $x10 = COPY
+# BASE-LABEL: name: unsafe_extract
+# BASE: G_LSHR
+# BASE: G_SHL
+# BASE: G_ASHR
+# PACKED-LABEL: name: byte_product
+# PACKED: G_MUL
+# PACKED-NEXT: $x10 = COPY
+# BASE-LABEL: name: byte_product
+# BASE: G_MUL
+# BASE: G_SHL
+# BASE: G_ASHR
+# PACKED-LABEL: name: wide_product
+# PACKED: G_MUL
+# PACKED: G_SHL
+# PACKED: G_ASHR
+# BASE-LABEL: name: wide_product
+# BASE: G_MUL
+# BASE: G_SHL
+# BASE: G_ASHR
+
+---
+name: signed_lane
+legalized: true
+body: |
+  bb.0:
+    liveins: $x10, $x11
+    %0:_(s32) = COPY $x10
+    %1:_(s32) = G_CONSTANT i32 8
+    %2:_(s32) = G_CONSTANT i32 16
+    %3:_(s32) = G_LSHR %0, %1
+    %4:_(s32) = G_SHL %3, %2
+    %5:_(s32) = G_ASHR %4, %2
+    $x10 = COPY %5(s32)
+    PseudoRET implicit $x10
+...
+---
+name: unsigned_lane
+legalized: true
+body: |
+  bb.0:
+    liveins: $x10, $x11
+    %0:_(s32) = COPY $x10
+    %1:_(s32) = G_CONSTANT i32 65535
+    %2:_(s32) = G_CONSTANT i32 8
+    %3:_(s32) = G_AND %0, %1
+    %4:_(s32) = G_LSHR %3, %2
+    $x10 = COPY %4(s32)
+    PseudoRET implicit $x10
+...
+---
+name: unsafe_extract
+legalized: true
+body: |
+  bb.0:
+    liveins: $x10, $x11
+    %0:_(s32) = COPY $x10
+    %1:_(s32) = G_CONSTANT i32 24
+    %2:_(s32) = G_CONSTANT i32 16
+    %3:_(s32) = G_LSHR %0, %1
+    %4:_(s32) = G_SHL %3, %2
+    %5:_(s32) = G_ASHR %4, %2
+    $x10 = COPY %5(s32)
+    PseudoRET implicit $x10
+...
+---
+name: byte_product
+legalized: true
+body: |
+  bb.0:
+    liveins: $x10, $x11
+    %0:_(s32) = COPY $x10
+    %1:_(s32) = COPY $x11
+    %2:_(s32) = G_SEXT_INREG %0, 8
+    %3:_(s32) = G_CONSTANT i32 255
+    %4:_(s32) = G_AND %1, %3
+    %5:_(s32) = G_MUL %2, %4
+    %6:_(s32) = G_CONSTANT i32 16
+    %7:_(s32) = G_SHL %5, %6
+    %8:_(s32) = G_ASHR %7, %6
+    $x10 = COPY %8(s32)
+    PseudoRET implicit $x10
+...
+---
+name: wide_product
+legalized: true
+body: |
+  bb.0:
+    liveins: $x10, $x11
+    %0:_(s32) = COPY $x10
+    %1:_(s32) = COPY $x11
+    %2:_(s32) = G_SEXT_INREG %0, 16
+    %3:_(s32) = G_CONSTANT i32 65535
+    %4:_(s32) = G_AND %1, %3
+    %5:_(s32) = G_MUL %2, %4
+    %6:_(s32) = G_CONSTANT i32 16
+    %7:_(s32) = G_SHL %5, %6
+    %8:_(s32) = G_ASHR %7, %6
+    $x10 = COPY %8(s32)
+    PseudoRET implicit $x10
+...
