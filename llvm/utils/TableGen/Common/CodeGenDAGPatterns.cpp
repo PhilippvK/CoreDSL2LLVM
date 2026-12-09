@@ -15,7 +15,9 @@
 #include "CodeGenInstruction.h"
 #include "CodeGenRegisters.h"
 #include "SubtargetFeatureInfo.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallSet.h"
@@ -4640,6 +4642,23 @@ static void DumpDepVars(MultipleUseVarSet &DepVars) {
 }
 #endif
 
+// A coarse, ordered-tree hash for isomorphism candidates. Deliberately omit
+// names, types, predicates and transforms: isIsomorphicTo remains
+// authoritative, including its dependent-variable-sensitive name comparison.
+// Equal trees must have equal hashes, while collisions merely cause an extra
+// full comparison.
+static size_t variantShapeHash(const TreePatternNode &N) {
+  if (N.isLeaf()) {
+    if (const auto *D = dyn_cast<DefInit>(N.getLeafValue()))
+      return hash_combine(true, D->getDef());
+    return hash_combine(true, N.getLeafValue());
+  }
+  hash_code H = hash_combine(false, N.getOperator(), N.getNumChildren());
+  for (const auto &Child : N.children())
+    H = hash_combine(H, variantShapeHash(Child));
+  return H;
+}
+
 /// CombineChildVariants - Given a bunch of permutations of each child of the
 /// 'operator' node, put them together in all possible ways.
 static void CombineChildVariants(
@@ -4651,6 +4670,10 @@ static void CombineChildVariants(
   for (const auto &Variants : ChildVariants)
     if (Variants.empty())
       return;
+
+  DenseMap<size_t, SmallVector<TreePatternNode *, 4>> ExistingVariants;
+  for (const auto &V : OutVariants)
+    ExistingVariants[variantShapeHash(*V)].push_back(V.get());
 
   // The end result is an all-pairs construction of the resultant pattern.
   std::vector<unsigned> Idxs(ChildVariants.size());
@@ -4688,11 +4711,15 @@ static void CombineChildVariants(
     // duplication due to things like commuting:
     //   (and GPRC:$a, GPRC:$b) -> (and GPRC:$b, GPRC:$a)
     // which are the same pattern.  Ignore the dups.
-    if (R->canPatternMatch(ErrString, CDP) &&
-        none_of(OutVariants, [&](TreePatternNodePtr Variant) {
-          return R->isIsomorphicTo(*Variant, DepVars);
-        }))
-      OutVariants.push_back(R);
+    if (R->canPatternMatch(ErrString, CDP)) {
+      auto &Candidates = ExistingVariants[variantShapeHash(*R)];
+      if (none_of(Candidates, [&](const TreePatternNode *Variant) {
+            return R->isIsomorphicTo(*Variant, DepVars);
+          })) {
+        OutVariants.push_back(R);
+        Candidates.push_back(R.get());
+      }
+    }
 
     // Increment indices to the next permutation by incrementing the
     // indices from last index backward, e.g., generate the sequence
@@ -4867,6 +4894,11 @@ void CodeGenDAGPatterns::GenerateVariants() {
   // intentionally do not reconsider these.  Any variants of added patterns have
   // already been added.
   //
+  DenseMap<size_t, SmallVector<unsigned, 4>> ExistingPatterns;
+  for (unsigned I = 0; I < PatternsToMatch.size(); ++I)
+    ExistingPatterns[variantShapeHash(PatternsToMatch[I].getSrcPattern())]
+        .push_back(I);
+
   for (unsigned i = 0, e = PatternsToMatch.size(); i != e; ++i) {
     MultipleUseVarSet DepVars;
     std::vector<TreePatternNodePtr> Variants;
@@ -4895,7 +4927,8 @@ void CodeGenDAGPatterns::GenerateVariants() {
 
       // Scan to see if an instruction or explicit pattern already matches this.
       bool AlreadyExists = false;
-      for (unsigned p = 0, e = PatternsToMatch.size(); p != e; ++p) {
+      auto &Candidates = ExistingPatterns[variantShapeHash(*Variant)];
+      for (unsigned p : Candidates) {
         // Skip if the top level predicates do not match.
         if ((i != p) && (PatternsToMatch[i].getPredicates() !=
                          PatternsToMatch[p].getPredicates()))
@@ -4920,6 +4953,7 @@ void CodeGenDAGPatterns::GenerateVariants() {
           PatternsToMatch[i].getAddedComplexity(), getNewUID(),
           PatternsToMatch[i].getGISelShouldIgnore(),
           PatternsToMatch[i].getHwModeFeatures());
+      Candidates.push_back(PatternsToMatch.size() - 1);
     }
 
     LLVM_DEBUG(errs() << "\n");
