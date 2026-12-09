@@ -43,7 +43,9 @@ add_llvm_component_library(LLVMGlobalISel
   CodeGen
   CodeGenTypes
   Core
+  InstCombine
   MC
+  ScalarOpts
   SelectionDAG
   Support
   Target

@@ -10,6 +10,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/CodeGen/GlobalISel/PatternGen.h"
+#include "ScalarPatternCanonicalization.h"
+#include "ScalarDAGPattern.h"
 #include "../../../tools/pattern-gen/lib/InstrInfo.hpp"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/ScopeExit.h"
@@ -49,6 +51,7 @@
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Transforms/Utils/PredicateInfo.h"
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -58,6 +61,13 @@
 #define DEBUG_TYPE "pattern-gen"
 
 using namespace llvm;
+
+static cl::opt<unsigned> MaxCanonicalCommutativeNodes(
+    "patterngen-max-canonical-commutative-nodes", cl::Hidden, cl::init(8),
+    cl::desc("Maximum nonconstant commutative nodes in an additional scalar "
+             "pattern"));
+
+
 
 STATISTIC(PatternGenNumInstructionsProcessed, "Processed instructions");
 STATISTIC(PatternGenNumInstructionsFailing, "Failing instructions");
@@ -791,6 +801,48 @@ struct CastNode : public PatternNode {
   static bool classof(const PatternNode *p) { return p->getKind() == PN_Cast; }
 };
 
+// Preserve the original extraction tree and emit equivalent post-combine forms.
+// Unsupported and non-scalar nodes are opaque, so their semantics and types
+// cannot be accidentally changed by scalar demanded-bit simplifications.
+static patterngen::ScalarPattern scalarPattern(PatternNode *N) {
+  using P = patterngen::ScalarPattern;
+  if (N->Type != LLT::scalar(32))
+    return P::leaf(N->patternString());
+  if (auto *C = dyn_cast<ConstantNode>(N))
+    return P::constant(uint32_t(C->Constant));
+  if (isa<RegisterNode>(N))
+    return P::input(N->patternString());
+  if (auto *C = dyn_cast<CastNode>(N)) {
+    if (C->Type == C->Value->Type)
+      return scalarPattern(C->Value.get());
+  }
+  if (auto *B = dyn_cast<BinopNode>(N)) {
+    if (B->Op == ISD::SETCC) {
+      auto *C = static_cast<CompareNode *>(B);
+      return P::operation("setcc", {scalarPattern(B->Left.get()),
+                                    scalarPattern(B->Right.get()),
+                                    P::leaf(CmpStr.at(C->Cond))});
+    }
+    static const std::unordered_map<int, std::string> Names = {
+        {TargetOpcode::G_AND, "and"}, {TargetOpcode::G_OR, "or"},
+        {TargetOpcode::G_XOR, "xor"}, {TargetOpcode::G_ADD, "add"},
+        {TargetOpcode::G_SUB, "sub"}, {TargetOpcode::G_MUL, "mul"},
+        {TargetOpcode::G_SHL, "shl"}, {TargetOpcode::G_LSHR, "srl"},
+        {TargetOpcode::G_ASHR, "sra"}};
+    auto I = Names.find(B->Op);
+    if (I != Names.end())
+      return P::operation(I->second, {scalarPattern(B->Left.get()),
+                                      scalarPattern(B->Right.get())});
+  }
+  if (auto *T = dyn_cast<TernopNode>(N)) {
+    if (T->Op == TargetOpcode::G_SELECT)
+      return P::operation("select", {scalarPattern(T->First.get()),
+                                     scalarPattern(T->Second.get()),
+                                     scalarPattern(T->Third.get())});
+  }
+  return P::leaf(N->patternString());
+}
+
 // Return equivalent scalar clamp trees only when the bounds are ordered.
 // The optimizer may interchange signed/unsigned min for nonnegative operands;
 // source-level min(max()) and max(min()) also need separate TableGen rules.
@@ -1220,6 +1272,12 @@ static PatternOrError traverseRegLoad(MachineRegisterInfo &MRI,
 
   bool SizeMismatch = (int)Type.getSizeInBits() != ReadSize;
 
+  // Widened any-extending loads still read the addressed register lane.
+  if (Cur.getOpcode() == TargetOpcode::G_LOAD && SizeMismatch && ReadOffset) {
+    Node = std::make_unique<BinopNode>(
+        Type, TargetOpcode::G_LSHR, std::move(Node),
+        std::make_unique<ConstantNode>(Type, ReadOffset * 8));
+  }
   if (Cur.getOpcode() == TargetOpcode::G_ZEXTLOAD && SizeMismatch) {
     if (ReadOffset != 0)
       Node = std::make_unique<BinopNode>(
@@ -1899,6 +1957,24 @@ bool PatternGen::runOnMachineFunction(MachineFunction &MF) {
               << "<(outs " << OutsString << "), (ins " << InsString << ")>;\n";
   }
 
+  // Copy-only rules have no SelectionDAG operation to cover. Selecting one
+  // can replace a node by an instruction using its own result as input.
+  // In particular, immediate specialization can turn an extract/shift into
+  // the identity. Keep the instruction definition, but do not emit that rule.
+  PatternNode *ScalarRoot = Node.get();
+  while (auto *Cast = dyn_cast<CastNode>(ScalarRoot)) {
+    if (Cast->Type != Cast->Value->Type)
+      break;
+    ScalarRoot = Cast->Value.get();
+  }
+  if (!MayLoad && !MayStore && !IsBranch && isa<RegisterNode>(ScalarRoot) &&
+      !ScalarRoot->IsImm) {
+    --PatternGenNumPatternsGenerated;
+    outs() << "Skipping copy-only pattern for " << InstName << '\n';
+    Generated = true;
+    return true;
+  }
+
   std::string PatternStr = Node->patternString();
   // Folding a shared load would introduce another memory access. In
   // particular, duplicating a volatile read changes observable behavior.
@@ -1983,6 +2059,60 @@ bool PatternGen::runOnMachineFunction(MachineFunction &MF) {
       outs() << "Pattern for " << InstName << " [" << InstMnemonic
              << "]: " << Variant << '\n';
       ++PatternGenNumPatternsGenerated;
+    }
+  }
+
+  if (!HasSideEffects && !MayLoad && !MayStore && !IsBranch && XLen == 32 &&
+      OutType == LLT::scalar(32)) {
+    auto Scalar = scalarPattern(Node.get());
+    StringSet<> RequiredInputs;
+    std::function<void(const patterngen::ScalarPattern &, StringSet<> &)>
+        CollectInputs =
+            [&](const patterngen::ScalarPattern &N, StringSet<> &Names) {
+              if (N.IsInput)
+                Names.insert(N.Op);
+              for (const auto &A : N.Args)
+                CollectInputs(A, Names);
+            };
+    CollectInputs(Scalar, RequiredInputs);
+    std::string Original = Scalar.str();
+    StringSet<> Seen;
+    Seen.insert(Original);
+    if (auto DAG = patterngen::combineScalarDAGPattern(Scalar, MF, true)) {
+      std::vector<patterngen::ScalarPattern> Variants = {*DAG};
+      Variants.push_back(patterngen::normalizeScalarAndMasks(
+          patterngen::distributeScalarAnd(*DAG)));
+      std::function<bool(const patterngen::ScalarPattern &, StringRef)> HasOp =
+          [&](const patterngen::ScalarPattern &N, StringRef Op) {
+            return N.Op == Op || llvm::any_of(N.Args, [&](const auto &A) {
+                     return HasOp(A, Op);
+                   });
+          };
+      auto Fields = Variants;
+      for (const auto &V : Fields)
+        if (!HasOp(V, "riscv_selectcc") &&
+            (RequiredInputs.size() > 1 || HasOp(V, "setcc"))) {
+          auto Orders = patterngen::scalarWordFieldOrders(V);
+          Variants.insert(Variants.end(), Orders.begin(), Orders.end());
+        }
+      for (const auto &V : Variants) {
+        if (V.Args.empty() || patterngen::scalarVariantExpansionCost(V) >
+                                  MaxCanonicalCommutativeNodes)
+          continue;
+        StringSet<> PresentInputs;
+        CollectInputs(V, PresentInputs);
+        if (llvm::any_of(RequiredInputs, [&](const auto &I) {
+              return !PresentInputs.contains(I.getKey());
+            }))
+          continue;
+        std::string Pattern = V.str();
+        if (!Seen.insert(Pattern).second)
+          continue;
+        OutStream << "let GISelShouldIgnore = 1 in def : Pat<\n\t(i32 "
+                  << Pattern << "),\n\t(" << TargetDefName << " "
+                  << PatternDstOps << ")>;\n\n";
+        ++PatternGenNumPatternsGenerated;
+      }
     }
   }
 
