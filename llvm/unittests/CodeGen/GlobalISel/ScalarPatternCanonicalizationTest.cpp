@@ -39,3 +39,9 @@ TEST(ScalarPatternCanonicalization, CountsOnlyNonconstantCommutations) {
             1u);
 }
 } // namespace
+
+TEST(ScalarPatternCanonicalization, TypesComparisonOperandsIndependentlyOfResult) {
+  auto N = P::operation("setcc", {P::input("GPR:$x"), P::input("GPR:$y"),
+                                    P::leaf("SETLT")});
+  EXPECT_EQ(N.str(), "(i32 (setcc (i32 GPR:$x), (i32 GPR:$y), SETLT))");
+}
