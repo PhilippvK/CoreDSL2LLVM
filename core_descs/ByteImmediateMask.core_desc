@@ -1,0 +1,34 @@
+// RUN: pattern-gen %s --riscv-xlen 32 --mattr=+m,+gpr32v --skip-formats --no-extend -o %t.td
+// RUN: FileCheck %s --input-file=%t.td
+// RUN: FileCheck %s --check-prefix=NO-REDUNDANT --input-file=%t.td
+// Fold nested constant masks before TableGen expands commutative variants.
+// Keep the direct broadcast-mask match and its encoded immediate.
+// CHECK: (and GPR:$rs1, (i32 84215045))
+// CHECK-NEXT: (SEAL5_CV_AND_SCI_B_ GPR:$rs1, 5)>;
+// NO-REDUNDANT-NOT: (and (and
+// NO-REDUNDANT: let Predicates
+// NO-REDUNDANT-NOT: (and (and
+InstructionSet XCoreVSimd {
+    instructions {
+        SEAL5_CV_AND_SCI_B [[has_side_effects]] [[llvm_instr="SEAL5_CV_AND_SCI_B"]] {
+            operands: {
+                unsigned<5> rd [[is_reg]] [[out]];
+                unsigned<5> rs1 [[is_reg]] [[in]];
+                signed<6> Imm6 [[is_imm]] [[in]] [[is_unroll_imm]] [[llvm_type=seal5_simm6]];
+            }
+            encoding: 5'b01101 :: 1'b0 :: Imm6[0:0] :: Imm6[5:1] :: rs1[4:0] :: 3'b111 :: rd[4:0] :: 7'b1111011;
+            assembly: {"seal5.cv.and.sci.b", "{name(rd)}, {name(rs1)}, {Imm6}"};
+            behavior: {
+                {
+                    {
+                        unsigned<8> seal5_lane0 = (unsigned<8>)((X[rs1][(7):(0)]) & ((unsigned<8>)((signed)(Imm6))));
+                        unsigned<8> seal5_lane1 = (unsigned<8>)((X[rs1][(15):(8)]) & ((unsigned<8>)((signed)(Imm6))));
+                        unsigned<8> seal5_lane2 = (unsigned<8>)((X[rs1][(23):(16)]) & ((unsigned<8>)((signed)(Imm6))));
+                        unsigned<8> seal5_lane3 = (unsigned<8>)((X[rs1][(31):(24)]) & ((unsigned<8>)((signed)(Imm6))));
+                        X[rd] = (((((unsigned<32>)(seal5_lane0)) << (0)) | (((unsigned<32>)(seal5_lane1)) << (8))) | (((unsigned<32>)(seal5_lane2)) << (16))) | (((unsigned<32>)(seal5_lane3)) << (24));
+                    }
+                }
+            }
+        }
+    }
+}
