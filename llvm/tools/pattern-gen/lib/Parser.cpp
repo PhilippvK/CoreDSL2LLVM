@@ -47,6 +47,8 @@ struct Value {
   int bitWidth;
   bool isSigned;
   bool isLValue;
+  llvm::Value *sliceOffset = nullptr;
+  int sliceStorageWidth = 0;
 
   Value(llvm::Value *llvalue, bool isSigned = false)
       : ll(llvalue), isSigned(isSigned) {
@@ -183,8 +185,18 @@ void promote_lvalue(llvm::IRBuilder<> &build, Value &v) {
     return;
 
   v.ll = build.CreateAlignedLoad(
-      llvm::Type::getIntNTy(build.getContext(), v.bitWidth), v.ll,
-      llvm::Align(ceil_to_pow2(v.bitWidth) / 8), v.ll->getName() + ".v");
+      llvm::Type::getIntNTy(build.getContext(),
+                            v.sliceOffset ? v.sliceStorageWidth : v.bitWidth),
+      v.ll,
+      llvm::Align(
+          ceil_to_pow2(v.sliceOffset ? v.sliceStorageWidth : v.bitWidth) / 8),
+      v.ll->getName() + ".v");
+  if (v.sliceOffset) {
+    v.ll = build.CreateLShr(v.ll, v.sliceOffset);
+    v.ll = build.CreateTrunc(
+        v.ll, llvm::Type::getIntNTy(build.getContext(), v.bitWidth));
+    v.sliceOffset = nullptr;
+  }
   v.isLValue = false;
 }
 
@@ -208,6 +220,10 @@ Value gen_subscript(TokenStream &ts, llvm::Function *func,
                     Value right) {
   auto &ctx = func->getContext();
   Value upper = ParseExpression(ts, func, build);
+  promote_lvalue(build, upper);
+  upper.isSigned = false;
+  upper.bitWidth = xlen;
+  fit_to_size(upper, build);
 
   int len = 0;
   Value lower;
@@ -239,7 +255,7 @@ Value gen_subscript(TokenStream &ts, llvm::Function *func,
     if (v->bitWidth != xlen) {
       v->isSigned = false;
       v->bitWidth = xlen;
-      fit_to_size(lower, build);
+      fit_to_size(*v, build);
     }
   }
 
@@ -252,6 +268,14 @@ Value gen_subscript(TokenStream &ts, llvm::Function *func,
   auto *constantLower = llvm::dyn_cast<llvm::ConstantInt>(lower.ll);
   bool alignedLower = constantLower &&
                       constantLower->getLimitedValue() % len == 0;
+  if (left.isLValue && !alignedLower && len < left.bitWidth) {
+    lower.bitWidth = left.bitWidth;
+    fit_to_size(lower, build);
+    left.sliceOffset = lower.ll;
+    left.sliceStorageWidth = left.bitWidth;
+    left.bitWidth = len;
+    return left;
+  }
   if (left.isLValue && alignedLower &&
       (len == 8 || len == 16 || len == 32 || len == xlen) &&
       left.bitWidth == xlen) {
@@ -343,6 +367,23 @@ Value gen_assign(TokenStream &ts, llvm::Function *func,
   promote_lvalue(build, right);
   right.bitWidth = left.bitWidth;
   fit_to_size(right, build);
+
+  if (left.sliceOffset) {
+    auto *storageTy = llvm::Type::getIntNTy(ctx, left.sliceStorageWidth);
+    auto *old = build.CreateAlignedLoad(
+        storageTy, left.ll,
+        llvm::Align(ceil_to_pow2(left.sliceStorageWidth) / 8));
+    auto *mask = llvm::ConstantInt::get(
+        ctx, llvm::APInt::getLowBitsSet(left.sliceStorageWidth, left.bitWidth));
+    auto *shiftedMask = build.CreateShl(mask, left.sliceOffset);
+    auto *bits = build.CreateShl(build.CreateZExt(right.ll, storageTy),
+                                 left.sliceOffset);
+    auto *merged = build.CreateOr(
+        build.CreateAnd(old, build.CreateNot(shiftedMask)), bits);
+    build.CreateAlignedStore(
+        merged, left.ll, llvm::Align(ceil_to_pow2(left.sliceStorageWidth) / 8));
+    return rightOriginal;
+  }
 
   build.CreateAlignedStore(right.ll, left.ll,
                            llvm::Align(ceil_to_pow2(right.bitWidth) / 8));
