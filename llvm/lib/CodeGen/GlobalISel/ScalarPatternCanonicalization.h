@@ -47,7 +47,10 @@ struct ScalarPattern {
     for (size_t I = 0; I < Args.size(); ++I) {
       if (I)
         S += ", ";
-      S += Args[I].str();
+      // The SETCC result type does not constrain its compared operands.
+      // GPR contains multiple value types, so scalar DAG operands need i32.
+      S += Op == "setcc" && I < 2 ? "(i32 " + Args[I].str() + ")"
+                                 : Args[I].str();
     }
     S += ")";
     return Op == "setcc" ? "(i32 " + S + ")" : S;
