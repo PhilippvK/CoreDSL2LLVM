@@ -1,3 +1,4 @@
+// RUN: python3 %S/check-dynamic-slices.py
 // RUN: pattern-gen %s --no-extend --riscv-xlen 32 -p IsRV32 -o %t.td | FileCheck %s
 // RUN: pattern-gen %s --no-extend --riscv-xlen 64 -p IsRV64 -o %t.td | FileCheck %s
 
