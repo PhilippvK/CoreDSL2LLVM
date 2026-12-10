@@ -1976,6 +1976,32 @@ bool PatternGen::runOnMachineFunction(MachineFunction &MF) {
   }
 
   std::string PatternStr = Node->patternString();
+  // Fold redundant constant masks before associative/commutative expansion.
+  // Retain every named operand; a constant/identity fold must not create an
+  // instruction pattern with unbound inputs.
+  if (!HasSideEffects && !MayLoad && !MayStore && !IsBranch && XLen == 32 &&
+      OutType == LLT::scalar(32)) {
+    auto Original = scalarPattern(Node.get());
+    auto Normalized = patterngen::normalizeScalarAndMasks(Original);
+    if (Normalized.str() != Original.str()) {
+      std::function<void(const patterngen::ScalarPattern &, StringSet<> &)>
+          CollectOperands =
+              [&](const patterngen::ScalarPattern &N, StringSet<> &Names) {
+                if (N.Args.empty() && N.Op.find('$') != std::string::npos)
+                  Names.insert(N.Op);
+                for (const auto &A : N.Args)
+                  CollectOperands(A, Names);
+              };
+      StringSet<> Required, Present;
+      CollectOperands(Original, Required);
+      CollectOperands(Normalized, Present);
+      if (Required.size() == Present.size() &&
+          llvm::all_of(Required, [&](const auto &I) {
+            return Present.contains(I.getKey());
+          }))
+        PatternStr = Normalized.str();
+    }
+  }
   // Folding a shared load would introduce another memory access. In
   // particular, duplicating a volatile read changes observable behavior.
   if (MayLoad && !isa<LoadNode>(Node.get())) {
