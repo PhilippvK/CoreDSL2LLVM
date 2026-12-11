@@ -45,3 +45,35 @@ TEST(ScalarPatternCanonicalization, TypesComparisonOperandsIndependentlyOfResult
                                     P::leaf("SETLT")});
   EXPECT_EQ(N.str(), "(i32 (setcc (i32 GPR:$x), (i32 GPR:$y), SETLT))");
 }
+
+TEST(ScalarPatternCanonicalization, PromotesOnlyExactNarrowExtractions) {
+  auto N = op("and", {op("srl", {x(), c(8)}), c(255)});
+  EXPECT_EQ(promotedNarrowScalarPattern(N).str(),
+            op("srl", {op("and", {x(), c(65535)}), c(8)}).str());
+  // Unrecognized masks and shifts must not acquire a different extraction.
+  for (auto M : {0u, 254u, 256u, 0xffffffffu}) {
+    auto Other = op("and", {op("srl", {x(), c(8)}), c(M)});
+    EXPECT_EQ(promotedNarrowScalarPattern(Other).str(), Other.str());
+  }
+  auto BadShift = op("and", {op("srl", {x(), c(32)}), c(255)});
+  EXPECT_EQ(promotedNarrowScalarPattern(BadShift).str(), BadShift.str());
+  for (uint32_t V = 0; V < 65536; ++V)
+    ASSERT_EQ((V >> 8) & 255, (V & 65535) >> 8);
+}
+
+TEST(ScalarPatternCanonicalization, SignExtendsOnlyRangeBoundedProducts) {
+  auto U = op("and", {x(), c(255)});
+  auto S = op("sra", {op("shl", {P::input("GPR:$y"), c(24)}), c(24)});
+  auto Product = op("mul", {U, S});
+  EXPECT_EQ(promotedNarrowScalarPattern(Product).str(),
+            op("sra", {op("shl", {Product, c(16)}), c(16)}).str());
+  auto Unsigned = op("mul", {U, U});
+  EXPECT_EQ(promotedNarrowScalarPattern(Unsigned).str(), Unsigned.str());
+  auto Unbounded = op("mul", {x(), S});
+  EXPECT_EQ(promotedNarrowScalarPattern(Unbounded).str(), Unbounded.str());
+  auto TooWide = op("mul", {op("and", {x(), c(511)}), S});
+  EXPECT_EQ(promotedNarrowScalarPattern(TooWide).str(), TooWide.str());
+  for (int32_t A = 0; A <= 255; ++A)
+    for (int32_t B = -128; B <= 127; ++B)
+      ASSERT_EQ(A * B, int32_t(int16_t(A * B)));
+}
