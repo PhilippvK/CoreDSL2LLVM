@@ -2104,6 +2104,17 @@ bool PatternGen::runOnMachineFunction(MachineFunction &MF) {
     std::string Original = Scalar.str();
     StringSet<> Seen;
     Seen.insert(Original);
+    // Promoted narrow arithmetic can have a different extraction/extension
+    // spelling from the symbolic source. Add one guarded alternate tree;
+    // do not enumerate independent choices at every node.
+    auto Promoted = patterngen::promotedNarrowScalarPattern(Scalar);
+    if (Promoted.str() != Original) {
+      OutStream << "let GISelShouldIgnore = 1 in def : Pat<\n\t(i32 "
+                << Promoted.str() << "),\n\t(" << TargetDefName << " "
+                << PatternDstOps << ")>;\n\n";
+      Seen.insert(Promoted.str());
+      ++PatternGenNumPatternsGenerated;
+    }
     if (auto DAG = patterngen::combineScalarDAGPattern(Scalar, MF, true)) {
       std::vector<patterngen::ScalarPattern> Variants = {*DAG};
       Variants.push_back(patterngen::normalizeScalarAndMasks(

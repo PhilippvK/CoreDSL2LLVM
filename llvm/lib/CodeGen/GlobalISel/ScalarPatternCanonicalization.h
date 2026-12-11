@@ -114,6 +114,52 @@ inline uint32_t scalarKnownZeroBits(const ScalarPattern &N) {
   return 0;
 }
 
+// Narrow byte computations may survive legalization as promoted i8/i16
+// operations. Preserve a bounded alternate spelling without changing semantics.
+inline ScalarPattern promotedNarrowScalarPattern(ScalarPattern N) {
+  for (auto &A : N.Args)
+    A = promotedNarrowScalarPattern(std::move(A));
+  if (N.isOp("and", 2)) {
+    for (unsigned I : {0u, 1u}) {
+      const auto &Mask = N.Args[I];
+      const auto &Shift = N.Args[1 - I];
+      if (!Mask.IsConstant || !Mask.Value || (Mask.Value & (Mask.Value + 1)) ||
+          !Shift.isOp("srl", 2) || !Shift.Args[1].IsConstant ||
+          Shift.Args[1].Value >= 32)
+        continue;
+      unsigned Width = 0;
+      for (uint32_t V = Mask.Value; V; V >>= 1)
+        ++Width;
+      unsigned S = Shift.Args[1].Value;
+      if (S && (Width + S == 8 || Width + S == 16))
+        return ScalarPattern::operation(
+            "srl", {ScalarPattern::operation(
+                        "and", {Shift.Args[0], ScalarPattern::constant(
+                                                   (Mask.Value << S) |
+                                                   ((uint32_t(1) << S) - 1))}),
+                    Shift.Args[1]});
+    }
+  }
+  if (N.isOp("mul", 2)) {
+    for (unsigned I : {0u, 1u}) {
+      const auto &U = N.Args[I];
+      const auto &S = N.Args[1 - I];
+      // [0,255] * [-128,127] fits signed i16. Do not apply to two
+      // unsigned bytes (255*255 does not fit) or unconstrained inputs.
+      if ((~scalarKnownZeroBits(U) & ~uint32_t(255)) || !S.isOp("sra", 2) ||
+          !S.Args[1].IsConstant || S.Args[1].Value != 24 ||
+          !S.Args[0].isOp("shl", 2) || !S.Args[0].Args[1].IsConstant ||
+          S.Args[0].Args[1].Value != 24)
+        continue;
+      return ScalarPattern::operation(
+          "sra",
+          {ScalarPattern::operation("shl", {N, ScalarPattern::constant(16)}),
+           ScalarPattern::constant(16)});
+    }
+  }
+  return N;
+}
+
 inline ScalarPattern normalizeScalarAndMasks(ScalarPattern N) {
   for (auto &A : N.Args)
     A = normalizeScalarAndMasks(std::move(A));
