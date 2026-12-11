@@ -47,7 +47,9 @@ combineScalarDAGPattern(const ScalarPattern &Root, MachineFunction &MF,
   const std::map<std::string, unsigned> Ops = {
       {"and", ISD::AND}, {"or", ISD::OR},   {"xor", ISD::XOR},
       {"add", ISD::ADD}, {"sub", ISD::SUB}, {"mul", ISD::MUL},
-      {"shl", ISD::SHL}, {"srl", ISD::SRL}, {"sra", ISD::SRA}};
+      {"shl", ISD::SHL}, {"srl", ISD::SRL}, {"sra", ISD::SRA},
+      {"smin", ISD::SMIN}, {"smax", ISD::SMAX},
+      {"umin", ISD::UMIN}, {"umax", ISD::UMAX}};
   const std::map<std::string, ISD::CondCode> Codes = {
       {"SETEQ", ISD::SETEQ},   {"SETNE", ISD::SETNE},   {"SETLT", ISD::SETLT},
       {"SETLE", ISD::SETLE},   {"SETGT", ISD::SETGT},   {"SETGE", ISD::SETGE},
@@ -86,6 +88,12 @@ combineScalarDAGPattern(const ScalarPattern &Root, MachineFunction &MF,
       return {};
     return DAG.getNode(It->second, DL, MVT::i32, A);
   };
+  auto SupportedType = [](Type *T) {
+    if (auto *V = dyn_cast<FixedVectorType>(T))
+      return V->getNumElements() <= 4 && V->getElementType()->isIntegerTy() &&
+             V->getElementType()->getIntegerBitWidth() <= 32;
+    return T->isIntegerTy() && T->getIntegerBitWidth() <= 32;
+  };
   std::unique_ptr<Module> RegisterModule;
   Function *RegisterFunction = nullptr;
   std::vector<std::string> ArgumentNames;
@@ -105,7 +113,8 @@ combineScalarDAGPattern(const ScalarPattern &Root, MachineFunction &MF,
       if (auto *Store = dyn_cast<StoreInst>(&I)) {
         if (Output || Store->isVolatile() || Store->isAtomic() ||
             !isa<Argument>(Store->getPointerOperand()) ||
-            !Store->getValueOperand()->getType()->isIntegerTy(32))
+            !SupportedType(Store->getValueOperand()->getType()) ||
+            Store->getValueOperand()->getType()->getPrimitiveSizeInBits() != 32)
           return std::nullopt;
         Output = Store;
       }
@@ -125,19 +134,19 @@ combineScalarDAGPattern(const ScalarPattern &Root, MachineFunction &MF,
     for (auto &A : MF.getFunction().args())
       ArgumentNames.push_back("GPR:$" + A.getName().str());
     std::function<Value *(Value *)> Clone = [&](Value *V) -> Value * {
-      if (isa<ConstantInt>(V))
+      if (isa<Constant>(V) && SupportedType(V->getType()))
         return V;
       auto It = Values.find(V);
       if (It != Values.end())
         return It->second;
       if (auto *Load = dyn_cast<LoadInst>(V)) {
         if (Load->isVolatile() || Load->isAtomic() ||
-            !Load->getType()->isIntegerTy())
+            !SupportedType(Load->getType()))
           return nullptr;
         int64_t Offset = 0;
         const auto *Arg = dyn_cast<Argument>(GetPointerBaseWithConstantOffset(
             Load->getPointerOperand(), Offset, MF.getDataLayout()));
-        unsigned Width = Load->getType()->getIntegerBitWidth();
+        unsigned Width = Load->getType()->getPrimitiveSizeInBits();
         if (!Arg || Arg->getParent() != &MF.getFunction() || Offset < 0 ||
             Offset > 4 || Offset * 8 + Width > 32)
           return nullptr;
@@ -145,12 +154,13 @@ combineScalarDAGPattern(const ScalarPattern &Root, MachineFunction &MF,
         if (Offset)
           X = B.CreateLShr(X, B.getInt32(Offset * 8));
         if (Width != 32)
-          X = B.CreateTrunc(X, Load->getType());
+          X = B.CreateTrunc(X, IntegerType::get(Context, Width));
+        if (Load->getType()->isVectorTy())
+          X = B.CreateBitCast(X, Load->getType());
         return Values[V] = X;
       }
       auto *I = dyn_cast<Instruction>(V);
-      if (!I || !I->getType()->isIntegerTy() ||
-          I->getType()->getIntegerBitWidth() > 32)
+      if (!I || !SupportedType(I->getType()))
         return nullptr;
       switch (I->getOpcode()) {
       case Instruction::And:
@@ -167,6 +177,7 @@ combineScalarDAGPattern(const ScalarPattern &Root, MachineFunction &MF,
       case Instruction::ZExt:
       case Instruction::SExt:
       case Instruction::Trunc:
+      case Instruction::BitCast:
         break;
       case Instruction::Call:
         if (!isa<IntrinsicInst>(I))
@@ -198,7 +209,7 @@ combineScalarDAGPattern(const ScalarPattern &Root, MachineFunction &MF,
     auto *Result = Clone(Output->getValueOperand());
     if (!Result)
       return std::nullopt;
-    B.CreateRet(Result);
+    B.CreateRet(B.CreateBitCast(Result, I32));
     legacy::FunctionPassManager PM(RegisterModule.get());
     PM.add(createInstructionCombiningPass());
     PM.add(createEarlyCSEPass());
@@ -209,14 +220,27 @@ combineScalarDAGPattern(const ScalarPattern &Root, MachineFunction &MF,
   }
   std::map<Value *, SDValue> IRValues;
   std::function<SDValue(Value *)> BuildIR = [&](Value *V) -> SDValue {
-    if (!V->getType()->isIntegerTy() || V->getType()->getIntegerBitWidth() > 32)
+    if (!SupportedType(V->getType()))
       return {};
     auto It = IRValues.find(V);
     if (It != IRValues.end())
       return It->second;
-    auto VT = MVT::getIntegerVT(V->getType()->getIntegerBitWidth());
+    auto VT = EVT::getEVT(V->getType());
     if (auto *C = dyn_cast<ConstantInt>(V))
       return DAG.getConstant(C->getZExtValue(), DL, VT);
+    if (auto *C = dyn_cast<Constant>(V)) {
+      if (!VT.isVector())
+        return {};
+      SmallVector<SDValue, 4> Elements;
+      for (unsigned I = 0; I < VT.getVectorNumElements(); ++I) {
+        auto *Element = C->getAggregateElement(I);
+        if (!Element || !isa<ConstantInt>(Element))
+          return {};
+        Elements.push_back(DAG.getConstant(cast<ConstantInt>(Element)->getValue(),
+                                          DL, VT.getVectorElementType()));
+      }
+      return DAG.getBuildVector(VT, DL, Elements);
+    }
     if (auto *Load = dyn_cast<LoadInst>(V)) {
       int64_t Offset = 0;
       const Value *Base = GetPointerBaseWithConstantOffset(
@@ -306,7 +330,7 @@ combineScalarDAGPattern(const ScalarPattern &Root, MachineFunction &MF,
         OP(Xor, XOR)
         OP(Add, ADD) OP(Sub, SUB) OP(Mul, MUL) OP(Shl, SHL) OP(LShr, SRL)
             OP(AShr, SRA) OP(Select, SELECT) OP(ZExt, ZERO_EXTEND)
-                OP(SExt, SIGN_EXTEND) OP(Trunc, TRUNCATE)
+                OP(SExt, SIGN_EXTEND) OP(Trunc, TRUNCATE) OP(BitCast, BITCAST)
 #undef OP
                     default : return {};
       }
@@ -326,12 +350,20 @@ combineScalarDAGPattern(const ScalarPattern &Root, MachineFunction &MF,
   DAG.Combine(BeforeLegalizeTypes, nullptr, CodeGenOptLevel::Aggressive);
   DAG.LegalizeTypes();
   DAG.Combine(AfterLegalizeTypes, nullptr, CodeGenOptLevel::Aggressive);
+  if (DAG.LegalizeVectors()) {
+    DAG.LegalizeTypes();
+    DAG.Combine(AfterLegalizeVectorOps, nullptr, CodeGenOptLevel::Aggressive);
+  }
   DAG.Legalize();
   DAG.Combine(AfterLegalizeDAG, nullptr, CodeGenOptLevel::Aggressive);
   std::function<std::optional<P>(SDValue)> Read =
       [&](SDValue V) -> std::optional<P> {
-    if (auto *C = dyn_cast<ConstantSDNode>(V))
-      return P::constant(C->getZExtValue());
+    if (auto *C = dyn_cast<ConstantSDNode>(V)) {
+      if (V.getValueType() == MVT::i32)
+        return P::constant(C->getZExtValue());
+      return P::leaf("(" + V.getValueType().getEVTString() + " " +
+                     std::to_string(C->getSExtValue()) + ")");
+    }
     auto *N = V.getNode();
     unsigned Opcode = N->getOpcode();
     if (Opcode == ISD::CopyFromReg) {
@@ -352,6 +384,16 @@ combineScalarDAGPattern(const ScalarPattern &Root, MachineFunction &MF,
     for (auto &E : Ops)
       if (E.second == Opcode)
         Name = E.first;
+    if (Opcode == ISD::BITCAST)
+      Name = "bitconvert";
+    if (Opcode == ISD::BUILD_VECTOR)
+      Name = "build_vector";
+    if (Opcode == ISD::ABS)
+      Name = "abs";
+    // ScalarPattern explicitly types SETCC operands as i32. Vector
+    // comparisons need a separate typed representation; fail closed here.
+    if (Opcode == ISD::SETCC && V.getValueType().isVector())
+      return std::nullopt;
     if (Opcode == ISD::SETCC)
       Name = "setcc";
     if (Opcode == ISD::SELECT)
@@ -367,7 +409,10 @@ combineScalarDAGPattern(const ScalarPattern &Root, MachineFunction &MF,
         return std::nullopt;
       A.push_back(std::move(*Child));
     }
-    return P::operation(Name, std::move(A));
+    auto Result = P::operation(Name, std::move(A));
+    if (V.getValueType().isVector())
+      return P::operation(V.getValueType().getEVTString(), {Result});
+    return Result;
   };
   if (DAG.getRoot().getOpcode() != ISD::CopyToReg)
     return std::nullopt;
