@@ -77,3 +77,17 @@ TEST(ScalarPatternCanonicalization, SignExtendsOnlyRangeBoundedProducts) {
     for (int32_t B = -128; B <= 127; ++B)
       ASSERT_EQ(A * B, int32_t(int16_t(A * B)));
 }
+
+TEST(ScalarPatternCanonicalization, AbsoluteValueRequiresMatchingSignAndInput) {
+  auto Sign = op("sra", {x(), c(31)});
+  auto Abs = op("xor", {op("add", {x(), Sign}), Sign});
+  EXPECT_EQ(promotedNarrowScalarPattern(Abs).str(),
+            op("smax", {x(), op("sub", {c(0), x()})}).str());
+  auto Wrong = op("xor", {op("add", {P::input("GPR:$y"), Sign}), Sign});
+  EXPECT_EQ(promotedNarrowScalarPattern(Wrong).str(), Wrong.str());
+  for (uint32_t V : {0u, 1u, 0x7fffffffu, 0x80000000u, 0xffffffffu}) {
+    uint32_t Mask = V & 0x80000000u ? 0xffffffffu : 0;
+    uint32_t Result = (V + Mask) ^ Mask;
+    EXPECT_EQ(Result, uint32_t(std::max(int32_t(V), int32_t(0u - V))));
+  }
+}

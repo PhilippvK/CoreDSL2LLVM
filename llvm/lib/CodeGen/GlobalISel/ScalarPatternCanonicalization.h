@@ -119,6 +119,23 @@ inline uint32_t scalarKnownZeroBits(const ScalarPattern &N) {
 inline ScalarPattern promotedNarrowScalarPattern(ScalarPattern N) {
   for (auto &A : N.Args)
     A = promotedNarrowScalarPattern(std::move(A));
+  // abs(X) with wrapping INT_MIN semantics. SelectionDAG may retain SMAX
+  // when the extension makes signed min/max legal.
+  if (N.isOp("xor", 2)) {
+    for (unsigned I : {0u, 1u}) {
+      const auto &Sign = N.Args[I];
+      const auto &Add = N.Args[1 - I];
+      if (!Sign.isOp("sra", 2) || !Sign.Args[1].IsConstant ||
+          Sign.Args[1].Value != 31 || !Add.isOp("add", 2))
+        continue;
+      for (unsigned J : {0u, 1u})
+        if (Add.Args[J].str() == Sign.Args[0].str() &&
+            Add.Args[1 - J].str() == Sign.str())
+          return ScalarPattern::operation("smax", {
+              Sign.Args[0], ScalarPattern::operation("sub", {
+                  ScalarPattern::constant(0), Sign.Args[0]})});
+    }
+  }
   if (N.isOp("and", 2)) {
     for (unsigned I : {0u, 1u}) {
       const auto &Mask = N.Args[I];
