@@ -1,0 +1,28 @@
+// RUN: pattern-gen %s -O0 --mattr=+m,+seal5-minmax32 --skip-formats -o %t.o0.td
+// RUN: FileCheck %s --check-prefix=O0 < %t.o0.ll
+// RUN: pattern-gen %s -O3 --mattr=+m,+seal5-minmax32 --skip-formats -o %t.o3.td
+// RUN: FileCheck %s --check-prefix=O3 < %t.o3.ll
+// RUN: not pattern-gen %s -O9 --skip-formats -o %t.bad.td 2>&1 | FileCheck %s --check-prefix=BAD
+// O0: icmp slt
+// O3: call i32 @llvm.smin.i32
+// BAD: Invalid optimization level
+InstructionSet XCoreVAlu {
+    instructions {
+        SEAL5_CV_MIN [[has_side_effects]] [[llvm_instr="SEAL5_CV_MIN"]] {
+            operands: {
+                unsigned<5> rd [[is_reg]] [[out]];
+                unsigned<5> rs1 [[is_reg]] [[in]];
+                unsigned<5> rs2 [[is_reg]] [[in]];
+            }
+            encoding: 7'b0101011 :: rs2[4:0] :: rs1[4:0] :: 3'b011 :: rd[4:0] :: 7'b0101011;
+            assembly: {"seal5.cv.min", "{name(rd)}, {name(rs1)}, {name(rs2)}"};
+            behavior: {
+                {
+                    {
+                        X[rd] = (unsigned<32>)((((signed)(X[rs1])) < ((signed)(X[rs2]))) ? (X[rs1]) : (X[rs2]));
+                    }
+                }
+            }
+        }
+    }
+}

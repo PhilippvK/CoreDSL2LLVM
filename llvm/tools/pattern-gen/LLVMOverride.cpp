@@ -485,9 +485,17 @@ void optimizeModule(llvm::TargetMachine *Machine, llvm::Module *Mod,
   PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
 
   // Create the pass manager.
-  // This one corresponds to a typical -O2 optimization pipeline.
-  ModulePassManager MPM =
-      PB.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O3);
+  // Honor the requested IR optimization level; legalization still runs later.
+  auto Level = llvm::OptimizationLevel::O3;
+  if (OptLevel == CodeGenOptLevel::None)
+    Level = llvm::OptimizationLevel::O0;
+  else if (OptLevel == CodeGenOptLevel::Less)
+    Level = llvm::OptimizationLevel::O1;
+  else if (OptLevel == CodeGenOptLevel::Default)
+    Level = llvm::OptimizationLevel::O2;
+  ModulePassManager MPM = OptLevel == CodeGenOptLevel::None
+      ? PB.buildO0DefaultPipeline(Level)
+      : PB.buildPerModuleDefaultPipeline(Level);
 
   // Optimize the IR!
   MPM.run(*Mod, MAM);

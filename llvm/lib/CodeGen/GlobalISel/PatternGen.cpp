@@ -1557,14 +1557,22 @@ bool PatternGen::runOnMachineFunction(MachineFunction &MF) {
     MF.print(errs());
   }
 
-  std::string InstName = MF.getName().str().substr(4);
+  std::string InstName = MF.getName().starts_with("impl")
+                             ? MF.getName().drop_front(4).str()
+                             : MF.getName().str();
   ++PatternGenNumInstructionsProcessed;
   {
     auto It = std::find_if(
         PatternGenArgs::Instrs->begin(), PatternGenArgs::Instrs->end(),
         [&](CDSLInstr const &Inst) { return Inst.name == InstName; });
-    assert(It != PatternGenArgs::Instrs->end() &&
-           "implementation function without instruction definition");
+    if (It == PatternGenArgs::Instrs->end()) {
+      errs() << "Pattern Generation failed for " << MF.getName()
+             << ": implementation/helper function without instruction definition; "
+                "IR optimization may be required\n";
+      ++PatternGenNumInstructionsFailing;
+      ++PatternGenNumPatternsFailing;
+      return true;
+    }
     CurInstr = It.base();
   }
   std::string InstMnemonic = CurInstr->mnemonic;
