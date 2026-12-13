@@ -74,7 +74,7 @@ static cl::opt<bool>
 
 // Determine optimization level.
 static cl::opt<char>
-    OptLevel("O",
+    OptLevel("O", cl::Prefix,
              cl::desc("Optimization level. [-O0, -O1, -O2, or -O3] "
                       "(default = '-O3')"),
              cl::cat(ToolOptions), cl::init('3'));
@@ -163,6 +163,9 @@ int main(int argc, char **argv) {
     case '3':
       Opt = llvm::CodeGenOptLevel::Aggressive;
       break;
+    default:
+      errs() << "Invalid optimization level: expected 0, 1, 2, or 3\n";
+      return 1;
     }
 
     PGArgsStruct Args{.Mattr = "",
