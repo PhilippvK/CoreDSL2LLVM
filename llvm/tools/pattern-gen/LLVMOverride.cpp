@@ -600,7 +600,9 @@ void optimizeModule(llvm::TargetMachine *Machine, llvm::Module *Mod,
     Changed |= combinePackedCompareLanes(*Mod);
   if (Changed) {
     MAM.invalidate(*Mod, PreservedAnalyses::none());
-    auto Cleanup = PB.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O3);
+    auto Cleanup = OptLevel == CodeGenOptLevel::None
+        ? PB.buildO0DefaultPipeline(Level)
+        : PB.buildPerModuleDefaultPipeline(Level);
     Cleanup.run(*Mod, MAM);
   }
 }

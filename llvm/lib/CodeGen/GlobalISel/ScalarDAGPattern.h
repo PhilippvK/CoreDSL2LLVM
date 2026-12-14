@@ -34,7 +34,8 @@ combineScalarDAGPattern(const ScalarPattern &Root, MachineFunction &MF,
   MachineModuleInfo MMI(&MF.getTarget());
   OptimizationRemarkEmitter ORE(&MF.getFunction());
   SelectionDAG DAG(MF.getTarget(), CodeGenOptLevel::Aggressive);
-  DAG.init(MF, ORE, nullptr, nullptr, nullptr, nullptr, nullptr, MMI, nullptr);
+  DAG.init(MF, ORE, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, MMI,
+           nullptr);
   FunctionLoweringInfo FLI{};
   FLI.MF = &MF;
   FLI.MBB = &MF.front();
