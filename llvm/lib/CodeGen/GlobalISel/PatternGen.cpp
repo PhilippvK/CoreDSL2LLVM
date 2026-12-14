@@ -640,7 +640,7 @@ struct UnopNode : public PatternNode {
         {TargetOpcode::G_TRUNC, "trunc"},
         {TargetOpcode::G_BSWAP, "bswap"},
         {TargetOpcode::G_BITREVERSE, "bitreverse"},
-        {TargetOpcode::G_BITCAST, "bitcast"},
+        {TargetOpcode::G_BITCAST, "bitconvert"},
         {TargetOpcode::G_CTLZ, "ctlz"},
         {TargetOpcode::G_CTTZ, "cttz"},
         {TargetOpcode::G_CTLZ_ZERO_POISON, "ctlz_zero_poison"},
@@ -654,9 +654,8 @@ struct UnopNode : public PatternNode {
       return "(" + TypeStr + " (splat_vector (" + lltToString(Operand->Type) +
              " " + Operand->patternString() + ")))";
 
-    // ignore bitcast ops for now
-    if ((Op == TargetOpcode::G_BITCAST) ||
-        (Op == TargetOpcode::G_CONSTANT_FOLD_BARRIER))
+    // Constant-fold barriers have no SelectionDAG representation.
+    if (Op == TargetOpcode::G_CONSTANT_FOLD_BARRIER)
       return Operand->patternString();
 
     return "(" + TypeStr + " (" + std::string(UnopStr.at(Op)) + " " +
@@ -664,8 +663,7 @@ struct UnopNode : public PatternNode {
   }
 
   LLT getRegisterTy(int OperandId) const override {
-    if (OperandId == -1 && Op != TargetOpcode::G_BITCAST &&
-        Op != TargetOpcode::G_CONSTANT_FOLD_BARRIER)
+    if (OperandId == -1 && Op != TargetOpcode::G_CONSTANT_FOLD_BARRIER)
       return Type;
     return Operand->getRegisterTy(OperandId);
   }
@@ -1423,6 +1421,12 @@ static PatternOrError traverse(MachineRegisterInfo &MRI, MachineInstr &Cur) {
       AsRegNode->Type = MRI.getType(Cur.getOperand(0).getReg());
       PatternArgs[AsRegNode->RegIdx].ArgTypeStr =
           lltToRegTypeStr(AsRegNode->Type);
+    } else {
+      // A computed value must retain its source type. In particular, scalar
+      // shifts of packed arithmetic require an explicit vector-to-scalar cast.
+      Node = std::make_unique<UnopNode>(
+          MRI.getType(Cur.getOperand(0).getReg()), TargetOpcode::G_BITCAST,
+          std::move(Node));
     }
 
     return std::make_pair(SUCCESS, std::move(Node));
@@ -1608,6 +1612,10 @@ static PatternOrError traverseRegStore(size_t Idx, MachineRegisterInfo &MRI,
   PatternArgs[Idx].Llt = Type;
   PatternArgs[Idx].ArgTypeStr = lltToRegTypeStr(Type);
 
+  // Register outputs already use the source register class for a final
+  // bitcast. Elide only that boundary cast, never casts within computations.
+  if (Root.getOpcode() == TargetOpcode::G_BITCAST)
+    return traverse(MRI, *MRI.getVRegDef(Root.getOperand(1).getReg()));
   return traverse(MRI, Root);
 }
 
@@ -2123,7 +2131,15 @@ bool PatternGen::runOnMachineFunction(MachineFunction &MF) {
       Seen.insert(Promoted.str());
       ++PatternGenNumPatternsGenerated;
     }
-    if (auto DAG = patterngen::combineScalarDAGPattern(Scalar, MF, true)) {
+    // Register-IR variants use scalar GPR inputs. A packed input class cannot
+    // bind the same named operand in both the scalar source and vector result.
+    bool HasPackedInputs = llvm::any_of(PatternArgs, [](const auto &Arg) {
+      return Arg.In && StringRef(Arg.ArgTypeStr).starts_with("GPR32V");
+    });
+    auto DAG = HasPackedInputs
+                   ? std::nullopt
+                   : patterngen::combineScalarDAGPattern(Scalar, MF, true);
+    if (DAG) {
       std::vector<patterngen::ScalarPattern> Variants = {*DAG};
       Variants.push_back(patterngen::normalizeScalarAndMasks(
           patterngen::distributeScalarAnd(*DAG)));

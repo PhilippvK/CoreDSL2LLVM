@@ -1,11 +1,11 @@
 // REQUIRES: riscv-registered-target
-// RUN: not pattern-gen %s -o %t.td --mattr=+m,+gpr32v --skip-formats > %t.log 2>&1
-// RUN: FileCheck %s --check-prefix=ERROR --input-file=%t.log
-// RUN: FileCheck %s --check-prefix=TD --input-file=%t.td
-// Reject mixed scalar/vector bitwise trees after a non-register bitcast is erased.
-// ERROR: Pattern Generation failed for implSEAL5_CV_AND_SC_B: format
-// TD: let Predicates
-// TD-NOT: def : Pat<
+// RUN: mkdir -p %t
+// RUN: pattern-gen %s -o %t/packed-wrap-average-generated.td --mattr=+m,+gpr32v --skip-formats -p "HasVendorXCoreVSimd, IsRV32"
+// RUN: FileCheck %s --input-file=%t/packed-wrap-average-generated.td
+// RUN: llvm-tblgen -gen-dag-isel -I %p/../../../include -I %t %p/Inputs/packed-wrap-average.td -o %t/dag.inc
+// A computed vector splat must retain its bitcast before a scalar AND.
+// CHECK: def : Pat<
+// CHECK: (bitconvert (v4i8 (splat_vector
 
 InstructionSet XCoreVSimd {
     instructions {

@@ -1,0 +1,37 @@
+// REQUIRES: riscv-registered-target
+// RUN: mkdir -p %t
+// RUN: pattern-gen %s -o %t/packed-wrap-average-generated.td --mattr=+m,+gpr32v --riscv-xlen=32 --skip-formats -p "HasVendorXCoreVSimd, IsRV32"
+// RUN: FileCheck %s --input-file=%t/packed-wrap-average-generated.td
+// RUN: llvm-tblgen -gen-dag-isel -I %p/../../../include -I %t %p/Inputs/packed-wrap-average.td -o %t/dag.inc
+// A wrapping byte addition followed by per-lane shifts must preserve bitcasts.
+// Previously extraction emitted scalar shifts of vector adds: TableGen rejected
+// the pattern with "Type set is empty for each HW mode". Check type inference,
+// as merely checking that a nonempty pattern was generated misses that failure.
+// CHECK: def SEAL5_CV_AVGU_B_
+// CHECK: def : Pat<
+// CHECK: (SEAL5_CV_AVGU_B_
+
+InstructionSet XCoreVSimd {
+    instructions {
+        SEAL5_CV_AVGU_B {
+            operands: {
+                unsigned<5> rd [[is_reg]] [[out]];
+                unsigned<5> rs1 [[is_reg]] [[in]];
+                unsigned<5> rs2 [[is_reg]] [[in]];
+            }
+            encoding: 5'b00011 :: 1'b0 :: 1'b0 :: rs2[4:0] :: rs1[4:0] :: 3'b001 :: rd[4:0] :: 7'b1111011;
+            assembly: {"seal5.cv.avgu.b", "{name(rd)}, {name(rs1)}, {name(rs2)}"};
+            behavior: {
+                if (1) {
+                    {
+                        unsigned<8> lane0 = (((unsigned<8>)((X[rs1][(7):(0)]) + (X[rs2][(7):(0)]))) >> (1))[(7):(0)];
+                        unsigned<8> lane1 = (((unsigned<8>)((X[rs1][(15):(8)]) + (X[rs2][(15):(8)]))) >> (1))[(7):(0)];
+                        unsigned<8> lane2 = (((unsigned<8>)((X[rs1][(23):(16)]) + (X[rs2][(23):(16)]))) >> (1))[(7):(0)];
+                        unsigned<8> lane3 = (((unsigned<8>)((X[rs1][(31):(24)]) + (X[rs2][(31):(24)]))) >> (1))[(7):(0)];
+                        X[rd] = ((((unsigned<32>)(lane0)) | (((unsigned<32>)(lane1)) << (8))) | (((unsigned<32>)(lane2)) << (16))) | (((unsigned<32>)(lane3)) << (24));
+                    }
+                }
+            }
+        }
+    }
+}
