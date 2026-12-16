@@ -25,6 +25,7 @@
 #include "llvm/CodeGen/MachineOperand.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/TargetOpcodes.h"
+#include "llvm/IR/IntrinsicsRISCV.h"
 #include "llvm/CodeGen/ValueTypes.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Type.h"
@@ -127,6 +128,7 @@ RISCVLegalizerInfo::RISCVLegalizerInfo(const RISCVSubtarget &ST)
   const LLT nxv8p0 = LLT::scalable_vector(8, p0);
   const LLT nxv16p0 = LLT::scalable_vector(16, p0);
 
+
   using namespace TargetOpcode;
 
   auto BoolVecTys = {nxv1s1, nxv2s1, nxv4s1, nxv8s1, nxv16s1, nxv32s1, nxv64s1};
@@ -138,30 +140,43 @@ RISCVLegalizerInfo::RISCVLegalizerInfo(const RISCVSubtarget &ST)
 
   auto PtrVecTys = {nxv1p0, nxv2p0, nxv4p0, nxv8p0, nxv16p0};
 
-  getActionDefinitionsBuilder({G_ADD, G_SUB})
-          .legalFor({sXLen})
-          .legalIf(typeIsLegalIntOrFPVec(0, IntOrFPVecTys, ST))
-          .legalIf(all(
-              typeInSet(0, XCVVecTys),
-              LegalityPredicate([=, &ST](const LegalityQuery &Query) {
-                return ST.hasVendorXCVsimd();
-              }
-          )))
-          .customFor(ST.is64Bit(), {s32})
-          .widenScalarToNextPow2(0)
-          .clampScalar(0, sXLen, sXLen);
+  auto PackedCompare = [&ST](unsigned Idx) -> LegalityPredicate {
+    return [Idx, &ST](const LegalityQuery &Q) {
+      return ST.hasGPR32VCmp() && ST.hasGPR32V() && !ST.is64Bit() &&
+             !ST.hasVInstructions() &&
+             (Q.Types[Idx] == LLT::fixed_vector(4, 8) ||
+              Q.Types[Idx] == LLT::fixed_vector(2, 16));
+    };
+  };
+
+  auto PackedFallback = [&ST](unsigned Idx) -> LegalityPredicate {
+    return [Idx, &ST](const LegalityQuery &Q) {
+      return ST.hasGPR32V() && !ST.is64Bit() && !ST.hasVInstructions() &&
+             Q.Types[Idx].isVector() && !Q.Types[Idx].isScalable();
+    };
+  };
+
+  for (unsigned Op : {G_ADD, G_SUB}) {
+    bool HasPackedOp = Op == G_ADD ? ST.hasGPR32VAdd() : ST.hasGPR32VSub();
+    getActionDefinitionsBuilder(Op)
+        .legalFor({sXLen})
+        .legalIf(typeIsLegalIntOrFPVec(0, IntOrFPVecTys, ST))
+        .legalIf(all(PackedFallback(0), typeInSet(0, XCVVecTys),
+                     LegalityPredicate([HasPackedOp](const LegalityQuery &) { return HasPackedOp; })))
+        .scalarizeIf(PackedFallback(0), 0)
+        .customFor(ST.is64Bit(), {s32})
+        .widenScalarToNextPow2(0)
+        .clampScalar(0, sXLen, sXLen);
+  }
 
   getActionDefinitionsBuilder({G_AND, G_OR, G_XOR})
-          .legalFor({sXLen})
-          .legalIf(typeIsLegalIntOrFPVec(0, IntOrFPVecTys, ST))
-          .legalIf(all(
-              typeInSet(0, XCVVecTys),
-              LegalityPredicate([=, &ST](const LegalityQuery &Query) {
-                return ST.hasVendorXCVsimd();
-              }
-          )))
-          .widenScalarToNextPow2(0)
-          .clampScalar(0, sXLen, sXLen);
+      .legalFor({sXLen})
+      .legalIf(typeIsLegalIntOrFPVec(0, IntOrFPVecTys, ST))
+      .bitcastIf(all(PackedFallback(0), typeInSet(0, XCVVecTys)),
+                 changeTo(0, s32))
+      .scalarizeIf(PackedFallback(0), 0)
+      .widenScalarToNextPow2(0)
+      .clampScalar(0, sXLen, sXLen);
 
 
   getActionDefinitionsBuilder({G_UADDE, G_UADDO, G_USUBE, G_USUBO}).lower();
@@ -173,18 +188,24 @@ RISCVLegalizerInfo::RISCVLegalizerInfo(const RISCVSubtarget &ST)
       .lower();
 
   auto &ShiftActions = getActionDefinitionsBuilder({G_SHL, G_ASHR, G_LSHR});
-  ShiftActions.legalFor({{sXLen, sXLen}})
+  ShiftActions.scalarizeIf(PackedFallback(0), 0)
+              .legalFor({{sXLen, sXLen}})
               .customFor(ST.is64Bit(), {{s32, s32}})
               .widenScalarToNextPow2(0)
               .clampScalar(1, sXLen, sXLen)
               .clampScalar(0, sXLen, sXLen);
 
   getActionDefinitionsBuilder({G_ZEXT, G_SEXT, G_ANYEXT})
+      .customIf(all(PackedCompare(0), LegalityPredicate([](const LegalityQuery &Q) {
+        return Q.Opcode == G_SEXT && Q.Types[1].isVector() &&
+               Q.Types[1].getScalarSizeInBits() == 1;
+      })))
       .legalFor({{s32, s16}})
       .legalFor(ST.is64Bit(), {{s64, s16}, {s64, s32}})
       .legalIf(all(typeIsLegalIntOrFPVec(0, IntOrFPVecTys, ST),
                    typeIsLegalIntOrFPVec(1, IntOrFPVecTys, ST)))
       .customIf(typeIsLegalBoolVec(1, BoolVecTys, ST))
+      .scalarizeIf(PackedFallback(0), 0)
       .maxScalar(0, sXLen);
 
   getActionDefinitionsBuilder(G_SEXT_INREG)
@@ -201,19 +222,30 @@ RISCVLegalizerInfo::RISCVLegalizerInfo(const RISCVSubtarget &ST)
       MergeUnmergeActions.legalIf(
           all(typeIs(BigTyIdx, s64), typeIs(LitTyIdx, s32)));
     }
+    if (ST.hasGPR32V() && !ST.is64Bit() && !ST.hasVInstructions()) {
+      if (Op == G_UNMERGE_VALUES)
+        MergeUnmergeActions.lowerIf(typeInSet(BigTyIdx, XCVVecTys));
+      MergeUnmergeActions.scalarizeIf(PackedFallback(BigTyIdx), BigTyIdx);
+    }
     MergeUnmergeActions.widenScalarToNextPow2(LitTyIdx, XLen)
         .widenScalarToNextPow2(BigTyIdx, XLen)
         .clampScalar(LitTyIdx, sXLen, sXLen)
         .clampScalar(BigTyIdx, sXLen, sXLen);
   }
 
-  getActionDefinitionsBuilder({G_FSHL, G_FSHR}).lower();
-
-  getActionDefinitionsBuilder({G_ROTR, G_ROTL})
-      .legalFor(ST.hasStdExtZbb() || ST.hasStdExtZbkb(), {{sXLen, sXLen}})
-      .customFor(ST.is64Bit() && (ST.hasStdExtZbb() || ST.hasStdExtZbkb()),
-                 {{s32, s32}})
+  getActionDefinitionsBuilder(G_FSHL).lower();
+  getActionDefinitionsBuilder(G_FSHR)
+      .customFor(!ST.is64Bit() && ST.hasSeal5Rotate32(), {{s32, s32}})
       .lower();
+
+  for (unsigned Opc : {G_ROTR, G_ROTL})
+    getActionDefinitionsBuilder(Opc)
+        .legalFor(ST.hasStdExtZbb() || ST.hasStdExtZbkb() ||
+                      (Opc == G_ROTR && !ST.is64Bit() && ST.hasSeal5Rotate32()),
+                  {{sXLen, sXLen}})
+        .customFor(ST.is64Bit() && (ST.hasStdExtZbb() || ST.hasStdExtZbkb()),
+                   {{s32, s32}})
+        .lower();
 
   getActionDefinitionsBuilder(G_BITREVERSE).maxScalar(0, sXLen).lower();
 
@@ -266,6 +298,7 @@ RISCVLegalizerInfo::RISCVLegalizerInfo(const RISCVSubtarget &ST)
       .legalFor(ST.is64Bit(), {s64})
       .legalIf(typeIsLegalBoolVec(0, BoolVecTys, ST))
       .legalIf(typeIsLegalIntOrFPVec(0, IntOrFPVecTys, ST))
+      .scalarizeIf(PackedFallback(0), 0)
       .widenScalarToNextPow2(0)
       .clampScalar(0, s16, sXLen);
 
@@ -276,13 +309,19 @@ RISCVLegalizerInfo::RISCVLegalizerInfo(const RISCVSubtarget &ST)
       .legalFor({s32, sXLen, p0})
       .legalIf(typeIsLegalBoolVec(0, BoolVecTys, ST))
       .legalIf(typeIsLegalIntOrFPVec(0, IntOrFPVecTys, ST))
+      .scalarizeIf(PackedFallback(0), 0)
       .widenScalarToNextPow2(0)
       .clampScalar(0, s32, sXLen);
 
   getActionDefinitionsBuilder(G_ICMP)
+      .legalIf(all(PackedCompare(1), LegalityPredicate([](const LegalityQuery &Q) {
+        return Q.Types[0] == Q.Types[1];
+      })))
+      .customIf(PackedCompare(1))
       .legalFor({{sXLen, sXLen}, {sXLen, p0}})
       .legalIf(all(typeIsLegalBoolVec(0, BoolVecTys, ST),
                    typeIsLegalIntOrFPVec(1, IntOrFPVecTys, ST)))
+      .scalarizeIf(PackedFallback(1), 1)
       .widenScalarOrEltToNextPow2OrMinSize(1, 8)
       .clampScalar(1, sXLen, sXLen)
       .clampScalar(0, sXLen, sXLen);
@@ -292,6 +331,7 @@ RISCVLegalizerInfo::RISCVLegalizerInfo(const RISCVSubtarget &ST)
       .legalIf(all(typeIsLegalIntOrFPVec(0, IntOrFPVecTys, ST),
                    typeIsLegalBoolVec(1, BoolVecTys, ST)))
       .legalFor(XLen == 64 || ST.hasStdExtD(), {{s64, sXLen}})
+      .scalarizeIf(PackedFallback(0), 0)
       .widenScalarToNextPow2(0)
       .clampScalar(0, s32, (XLen == 64 || ST.hasStdExtD()) ? s64 : s32)
       .clampScalar(1, sXLen, sXLen);
@@ -344,7 +384,7 @@ RISCVLegalizerInfo::RISCVLegalizerInfo(const RISCVSubtarget &ST)
         {{s64, p0, s64, getScalarMemAlign(64)}});
   }
 
-  if (ST.hasVendorXCVsimd()) {
+  if (ST.hasGPR32V() && !ST.is64Bit()) {
     LoadActions.bitcastIf(LegalityPredicates::typeInSet(0, XCVVecTys),
                                LegalizeMutations::changeTo(0, LLT::scalar(32)));
     StoreActions.bitcastIf(LegalityPredicates::typeInSet(0, XCVVecTys),
@@ -359,8 +399,17 @@ RISCVLegalizerInfo::RISCVLegalizerInfo(const RISCVSubtarget &ST)
             LegalityPredicates::typeIs(1, s32),
             LegalityPredicates::typeInSet(0, XCVVecTys)));
 
-    getActionDefinitionsBuilder(G_INSERT_VECTOR_ELT).legalFor(XCVVecTys);
-    ShiftActions.legalFor(XCVVecTys);
+    getActionDefinitionsBuilder(G_BUILD_VECTOR)
+        .customIf(LegalityPredicates::typeInSet(0, XCVVecTys))
+        // Other vector builds are artifacts of scalarization. Their users
+        // unmerge them and the artifact combiner removes the temporary vector.
+        .legalIf(PackedFallback(0));
+
+    getActionDefinitionsBuilder(G_SPLAT_VECTOR)
+        .legalIf(all(typeInSet(0, XCVVecTys), typeIs(1, s32)))
+        .clampScalar(1, s32, s32);
+
+    // Additional packed operations are enabled only as their selectors are tested.
   }
 
   // Vector loads/stores.
@@ -428,6 +477,9 @@ RISCVLegalizerInfo::RISCVLegalizerInfo(const RISCVSubtarget &ST)
     }
   }
 
+  LoadActions.scalarizeIf(PackedFallback(0), 0);
+  StoreActions.scalarizeIf(PackedFallback(0), 0);
+
   LoadActions.widenScalarToNextPow2(0, /* MinSize = */ 8)
       .lowerIfMemSizeNotByteSizePow2()
       .clampScalar(0, s16, sXLen)
@@ -456,7 +508,9 @@ RISCVLegalizerInfo::RISCVLegalizerInfo(const RISCVSubtarget &ST)
   getActionDefinitionsBuilder(G_BRINDIRECT).legalFor({p0});
 
   getActionDefinitionsBuilder(G_PHI)
+      .legalFor(ST.hasGPR32V() && !ST.is64Bit(), XCVVecTys)
       .legalFor({p0, s32, sXLen})
+      .scalarizeIf(PackedFallback(0), 0)
       .widenScalarToNextPow2(0)
       .clampScalar(0, s32, sXLen);
 
@@ -466,7 +520,8 @@ RISCVLegalizerInfo::RISCVLegalizerInfo(const RISCVSubtarget &ST)
   if (ST.hasStdExtZmmul()) {
     getActionDefinitionsBuilder(G_MUL)
         .legalFor({sXLen})
-        .widenScalarToNextPow2(0)
+        .scalarizeIf(PackedFallback(0), 0)
+      .widenScalarToNextPow2(0)
         .clampScalar(0, sXLen, sXLen);
 
     // clang-format off
@@ -479,7 +534,8 @@ RISCVLegalizerInfo::RISCVLegalizerInfo(const RISCVSubtarget &ST)
   } else {
     getActionDefinitionsBuilder(G_MUL)
         .libcallFor({sXLen, sDoubleXLen})
-        .widenScalarToNextPow2(0)
+        .scalarizeIf(PackedFallback(0), 0)
+      .widenScalarToNextPow2(0)
         .clampScalar(0, sXLen, sDoubleXLen);
 
     getActionDefinitionsBuilder({G_SMULH, G_UMULH}).lowerFor({sXLen});
@@ -523,7 +579,10 @@ RISCVLegalizerInfo::RISCVLegalizerInfo(const RISCVSubtarget &ST)
       .lower();
 
   getActionDefinitionsBuilder({G_UMAX, G_UMIN, G_SMAX, G_SMIN})
-      .legalFor(ST.hasStdExtZbb() || ST.hasVendorXCValu(), {sXLen})
+      .legalFor(ST.hasStdExtZbb() || ST.hasVendorXCValu() ||
+                    (!ST.is64Bit() && ST.hasSeal5MinMax32()),
+                {sXLen})
+      .scalarizeIf(PackedFallback(0), 0)
       .minScalar(ST.hasStdExtZbb(), 0, sXLen)
       .lower();
 
@@ -729,6 +788,28 @@ RISCVLegalizerInfo::RISCVLegalizerInfo(const RISCVSubtarget &ST)
       .customIf(all(typeIsLegalIntOrFPVec(0, IntOrFPVecTys, ST),
                     typeIsLegalIntOrFPVec(1, IntOrFPVecTys, ST)));
 
+  getActionDefinitionsBuilder(G_TRUNC)
+      .scalarizeIf(PackedFallback(0), 0)
+      .legalIf([=](const LegalityQuery &Q) {
+        return Q.Types[0].isScalar() && Q.Types[1].isScalar();
+      });
+  getActionDefinitionsBuilder(G_CONCAT_VECTORS)
+      .customIf(all(PackedFallback(0), typeInSet(0, XCVVecTys)))
+      .legalIf(PackedFallback(0));
+  getActionDefinitionsBuilder(G_EXTRACT_VECTOR_ELT)
+      .bitcastIf(all(PackedFallback(1), typeInSet(1, XCVVecTys)),
+                 changeTo(1, s32))
+      .scalarizeIf(PackedFallback(1), 1);
+  getActionDefinitionsBuilder(G_INSERT_VECTOR_ELT)
+      .bitcastIf(all(PackedFallback(0), typeInSet(0, XCVVecTys)),
+                 changeTo(0, s32))
+      .scalarizeIf(PackedFallback(0), 0);
+  getActionDefinitionsBuilder(G_SHUFFLE_VECTOR)
+      .customIf(PackedFallback(0))
+      .unsupported();
+  getActionDefinitionsBuilder(G_BITCAST)
+      .lowerIf(LegalityPredicates::any(PackedFallback(0), PackedFallback(1)));
+
   getLegacyLegalizerInfo().computeTables();
   verify(*ST.getInstrInfo());
 }
@@ -766,6 +847,9 @@ bool RISCVLegalizerInfo::legalizeIntrinsic(LegalizerHelper &Helper,
     MI.eraseFromParent();
     return true;
   }
+  case Intrinsic::riscv_pg_branch:
+    return true;
+
   }
 }
 
@@ -1358,6 +1442,109 @@ bool RISCVLegalizerInfo::legalizeCustom(
   MachineIRBuilder &MIRBuilder = Helper.MIRBuilder;
   MachineRegisterInfo &MRI = *MIRBuilder.getMRI();
   MachineFunction &MF = *MI.getParent()->getParent();
+  const auto &ST = MF.getSubtarget<RISCVSubtarget>();
+  auto IsPacked = [](LLT Ty) {
+    return Ty == LLT::fixed_vector(4, 8) || Ty == LLT::fixed_vector(2, 16);
+  };
+  if (ST.hasGPR32VCmp() && ST.hasGPR32V() && !ST.is64Bit() &&
+      !ST.hasVInstructions()) {
+    if (MI.getOpcode() == TargetOpcode::G_SEXT &&
+        IsPacked(MRI.getType(MI.getOperand(0).getReg()))) {
+      auto *Cmp = getDefIgnoringCopies(MI.getOperand(1).getReg(), MRI);
+      if (Cmp && Cmp->getOpcode() == TargetOpcode::G_ICMP &&
+          MRI.getType(Cmp->getOperand(2).getReg()) ==
+              MRI.getType(MI.getOperand(0).getReg())) {
+        MIRBuilder.buildICmp(static_cast<CmpInst::Predicate>(Cmp->getOperand(1).getPredicate()),
+                             MI.getOperand(0).getReg(), Cmp->getOperand(2).getReg(),
+                             Cmp->getOperand(3).getReg());
+        MI.eraseFromParent();
+        return true;
+      }
+      return Helper.fewerElementsVector(MI, 0,
+                 LLT::scalar(MRI.getType(MI.getOperand(0).getReg()).getScalarSizeInBits())) ==
+             LegalizerHelper::Legalized;
+    }
+    if (MI.getOpcode() == TargetOpcode::G_ICMP &&
+        IsPacked(MRI.getType(MI.getOperand(2).getReg()))) {
+      Register Mask = MI.getOperand(0).getReg();
+      LLT Ty = MRI.getType(MI.getOperand(2).getReg());
+      SmallVector<MachineInstr *, 4> Extensions;
+      for (auto &Use : MRI.use_nodbg_instructions(Mask)) {
+        if (Use.getOpcode() != TargetOpcode::G_SEXT ||
+            MRI.getType(Use.getOperand(0).getReg()) != Ty)
+          return Helper.fewerElementsVector(MI, 1, Ty.getElementType()) ==
+                 LegalizerHelper::Legalized;
+        Extensions.push_back(&Use);
+      }
+      for (auto *Ext : Extensions) {
+        MIRBuilder.buildICmp(static_cast<CmpInst::Predicate>(MI.getOperand(1).getPredicate()),
+                             Ext->getOperand(0).getReg(), MI.getOperand(2).getReg(),
+                             MI.getOperand(3).getReg());
+        Ext->eraseFromParent();
+      }
+      MI.eraseFromParent();
+      return true;
+    }
+  }
+  if (MI.getOpcode() == TargetOpcode::G_SHUFFLE_VECTOR) {
+    SmallVector<Register, 16> Inputs, Outputs;
+    LLT EltTy = MRI.getType(MI.getOperand(1).getReg()).getElementType();
+    for (unsigned I : {1U, 2U}) {
+      auto Parts = MIRBuilder.buildUnmerge(EltTy, MI.getOperand(I).getReg());
+      for (unsigned J = 0; J < Parts->getNumDefs(); ++J)
+        Inputs.push_back(Parts.getReg(J));
+    }
+    for (int I : MI.getOperand(3).getShuffleMask())
+      Outputs.push_back(I < 0 ? MIRBuilder.buildUndef(EltTy).getReg(0)
+                              : Inputs[I]);
+    MIRBuilder.buildBuildVector(MI.getOperand(0).getReg(), Outputs);
+    MI.eraseFromParent();
+    return true;
+  }
+  if (MI.getOpcode() == TargetOpcode::G_CONCAT_VECTORS) {
+    SmallVector<Register, 8> Elements;
+    for (unsigned I = 1; I < MI.getNumOperands(); ++I) {
+      Register Src = MI.getOperand(I).getReg();
+      auto Parts = MIRBuilder.buildUnmerge(MRI.getType(Src).getElementType(), Src);
+      for (unsigned J = 0; J < Parts->getNumDefs(); ++J)
+        Elements.push_back(Parts.getReg(J));
+    }
+    MIRBuilder.buildBuildVector(MI.getOperand(0).getReg(), Elements);
+    MI.eraseFromParent();
+    return true;
+  }
+  if (MI.getOpcode() == TargetOpcode::G_BUILD_VECTOR) {
+    Register Dst = MI.getOperand(0).getReg();
+    LLT Ty = MRI.getType(Dst);
+    unsigned Bits = Ty.getScalarSizeInBits();
+    LLT WordTy = LLT::scalar(32);
+    // Preserve broadcasts so packed scalar forms can match the original word.
+    if (Ty == LLT::fixed_vector(4, 8) || Ty == LLT::fixed_vector(2, 16)) {
+      Register First = MI.getOperand(1).getReg();
+      bool Splat = true;
+      for (unsigned I = 2; I < MI.getNumOperands(); ++I)
+        Splat &= MI.getOperand(I).getReg() == First;
+      if (Splat) {
+        auto Scalar = MIRBuilder.buildAnyExtOrTrunc(WordTy, First);
+        MIRBuilder.buildInstr(TargetOpcode::G_SPLAT_VECTOR, {Dst},
+                              {Scalar.getReg(0)});
+        MI.eraseFromParent();
+        return true;
+      }
+    }
+    auto Packed = MIRBuilder.buildConstant(WordTy, 0);
+    for (unsigned I = 1; I < MI.getNumOperands(); ++I) {
+      auto Lane = MIRBuilder.buildZExtOrTrunc(WordTy, MI.getOperand(I).getReg());
+      auto Mask = MIRBuilder.buildConstant(WordTy, (1U << Bits) - 1);
+      Lane = MIRBuilder.buildAnd(WordTy, Lane, Mask);
+      auto Shift = MIRBuilder.buildConstant(WordTy, (I - 1) * Bits);
+      Lane = MIRBuilder.buildShl(WordTy, Lane, Shift);
+      Packed = MIRBuilder.buildOr(WordTy, Packed, Lane);
+    }
+    MIRBuilder.buildBitcast(Dst, Packed);
+    MI.eraseFromParent();
+    return true;
+  }
   switch (MI.getOpcode()) {
   default:
     // No idea what to do.
@@ -1391,6 +1578,16 @@ bool RISCVLegalizerInfo::legalizeCustom(
     MO.setReg(DstALU);
 
     Helper.Observer.changedInstr(MI);
+    return true;
+  }
+  case TargetOpcode::G_FSHR: {
+    auto [Dst, X, Y, Amt] = MI.getFirst4Regs();
+    if (X != Y)
+      return Helper.lowerFunnelShiftAsShifts(MI) == LegalizerHelper::Legalized;
+    // At -O0 the optional combiner does not turn a same-input funnel shift
+    // into a rotate. Preserve that opportunity during legalization as well.
+    MIRBuilder.buildRotateRight(Dst, X, Amt);
+    MI.eraseFromParent();
     return true;
   }
   case TargetOpcode::G_SEXT_INREG: {

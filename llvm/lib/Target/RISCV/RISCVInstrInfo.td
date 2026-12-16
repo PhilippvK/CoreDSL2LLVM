@@ -368,6 +368,17 @@ def bare_simm13_lsb0 : BareSImm13Lsb0MaybeSym,
 // is used to match with a basic block (eg. BccPat<>).
 def bare_simm13_lsb0_bb : BareSImm13Lsb0MaybeSym;
 
+// PatternGen fields retain displacement bit zero, unlike RVInstB's shifted
+// imm12 field. Keep the full displacement when encoding their B-format layouts.
+def patterngen_btarget : BareSImm13Lsb0MaybeSym {
+  let ParserMatchClass = BareSImmNLsb0AsmOperand<13>;
+  let PrintMethod = "printBranchOperand";
+  let EncoderMethod = "getImmOpValue";
+  let DecoderMethod = "decodeSImmOperand<13>";
+  let OperandType = "OPERAND_PCREL";
+}
+
+
 class UImm20OperandMaybeSym : RISCVUImmOp<20> {
   let MCOperandPredicate = [{
     int64_t Imm;
@@ -2314,3 +2325,36 @@ include "RISCVInstrInfoXAndes.td"
 //===----------------------------------------------------------------------===//
 
 include "RISCVInstrGISel.td"
+
+// Optional PatternGen output for the ordinary TableGen pattern importer.
+#ifdef USE_GENERATED_FORMATS
+include "patternsInstrFormat.td"
+#endif
+#ifdef USE_GENERATED_PATTERNS
+include "patterns.td"
+#endif
+
+// PATTERNGEN_GPR32V_BRIDGES_BEGIN
+// Packed vectors and i32 share the same physical integer registers.
+let Predicates = [HasGPR32V, IsRV32] in {
+def : Pat<(v4i8 (bitconvert (i32 GPR:$src))),
+          (COPY_TO_REGCLASS GPR:$src, GPR32V4)>;
+def : Pat<(i32 (bitconvert (v4i8 GPR32V4:$src))),
+          (COPY_TO_REGCLASS GPR32V4:$src, GPR)>;
+def : Pat<(v2i16 (bitconvert (i32 GPR:$src))),
+          (COPY_TO_REGCLASS GPR:$src, GPR32V2)>;
+def : Pat<(i32 (bitconvert (v2i16 GPR32V2:$src))),
+          (COPY_TO_REGCLASS GPR32V2:$src, GPR)>;
+}
+// Broadcasts which do not fold into a packed instruction use scalar shifts.
+let Predicates = [HasGPR32V, IsRV32] in {
+def : Pat<(v4i8 (splat_vector (i32 GPR:$src))),
+          (COPY_TO_REGCLASS
+            (OR (SLLI (ANDI GPR:$src, 255), 24),
+              (OR (SLLI (ANDI GPR:$src, 255), 16),
+                (OR (SLLI (ANDI GPR:$src, 255), 8), (ANDI GPR:$src, 255)))), GPR32V4)>;
+def : Pat<(v2i16 (splat_vector (i32 GPR:$src))),
+          (COPY_TO_REGCLASS (OR (SLLI GPR:$src, 16),
+                               (SRLI (SLLI GPR:$src, 16), 16)), GPR32V2)>;
+}
+// PATTERNGEN_GPR32V_BRIDGES_END

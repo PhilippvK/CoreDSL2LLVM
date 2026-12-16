@@ -1,0 +1,58 @@
+# REQUIRES: riscv-registered-target
+# RUN: llc -mtriple=riscv32 -mattr=+seal5-rotate32,+seal5-minmax32 -run-pass=legalizer -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=CAP
+# RUN: llc -mtriple=riscv32 -run-pass=legalizer -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=BASE
+
+# CAP-LABEL: name: same_input_fshr
+# CAP: G_ROTR
+# BASE-LABEL: name: same_input_fshr
+# BASE-NOT: G_ROTR
+# BASE: G_SHL
+# BASE: G_LSHR
+# CAP-LABEL: name: different_input_fshr
+# CAP-NOT: G_ROTR
+# CAP: G_SHL
+# CAP: G_LSHR
+# BASE-LABEL: name: different_input_fshr
+# BASE-NOT: G_ROTR
+# BASE: G_SHL
+# BASE: G_LSHR
+# CAP-LABEL: name: minmax
+# CAP: G_SMIN
+# BASE-LABEL: name: minmax
+# BASE-NOT: G_SMIN
+# BASE: G_ICMP
+# BASE: G_SELECT
+
+---
+name: same_input_fshr
+body: |
+  bb.0:
+    liveins: $x10, $x11
+    %0:_(s32) = COPY $x10
+    %1:_(s32) = COPY $x11
+    %2:_(s32) = G_FSHR %0, %0, %1
+    $x10 = COPY %2(s32)
+    PseudoRET implicit $x10
+...
+---
+name: different_input_fshr
+body: |
+  bb.0:
+    liveins: $x10, $x11
+    %0:_(s32) = COPY $x10
+    %1:_(s32) = COPY $x11
+    %2:_(s32) = G_FSHR %0, %1, %1
+    $x10 = COPY %2(s32)
+    PseudoRET implicit $x10
+...
+---
+name: minmax
+body: |
+  bb.0:
+    liveins: $x10, $x11
+    %0:_(s32) = COPY $x10
+    %1:_(s32) = COPY $x11
+    %2:_(s32) = G_SMIN %0, %1
+    $x10 = COPY %2(s32)
+    PseudoRET implicit $x10
+...

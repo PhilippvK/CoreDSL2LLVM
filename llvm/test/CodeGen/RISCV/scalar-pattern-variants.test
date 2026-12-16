@@ -1,0 +1,112 @@
+// REQUIRES: riscv-registered-target
+// RUN: pattern-gen %s -o %t.td --mattr=+m,+seal5-minmax32,+seal5-rotate32 --skip-formats > %t.log 2>&1
+// RUN: FileCheck %s --check-prefix=LOG --input-file=%t.log
+// RUN: FileCheck %s --input-file=%t.td
+// Clamps, immediate rounded subtraction, and zero-guarded rotates need the
+// equivalent canonical trees used by LLVM's instruction selectors.
+
+// CHECK: (smin (smax GPR:$rs1, (i32 -1)), (i32 0))
+// CHECK-NEXT: {{.*}}(SEAL5_CV_CLIP_ GPR:$rs1, 0)>;
+// CHECK: (smax (smin GPR:$rs1, (i32 0)), (i32 -1))
+// CHECK-NEXT: {{.*}}(SEAL5_CV_CLIP_ GPR:$rs1, 0)>;
+// CHECK: (umin (smax GPR:$rs1, (i32 0)), (i32 1))
+// CHECK-NEXT: {{.*}}(SEAL5_CV_CLIPU_ GPR:$rs1, 2)>;
+// CHECK: (sra (add (sub GPR:$rs1, GPR:$rs2), (i32 1)), (i32 1))
+// CHECK-NEXT: {{.*}}(SEAL5_CV_SUBRN_ GPR:$rs1, GPR:$rs2, 1)>;
+// CHECK: (srl (add (sub GPR:$rs1, GPR:$rs2), (i32 1)), (i32 1))
+// CHECK-NEXT: {{.*}}(SEAL5_CV_SUBURN_ GPR:$rs1, GPR:$rs2, 1)>;
+// CHECK: (i32 (rotr GPR:$rs1, GPR:$rs2))
+// CHECK-NEXT: {{.*}}(SEAL5_CV_ROR_ GPR:$rs1, GPR:$rs2)>;
+// LOG: Skipped constant specialization for SEAL5_CV_CLIPU_0
+// LOG: Skipped constant specialization for SEAL5_CV_CLIPU_1
+
+InstructionSet PortRegression {
+    instructions {
+SEAL5_CV_CLIP [[has_side_effects]] [[llvm_instr="SEAL5_CV_CLIP"]] {
+            operands: {
+                unsigned<5> rd [[is_reg]] [[out]];
+                unsigned<5> rs1 [[is_reg]] [[in]];
+                unsigned<5> Iuimm5 [[is_imm]] [[in]] [[is_unroll_imm]] [[llvm_type=seal5_uimm5]];
+            }
+            encoding: 7'b0111000 :: Iuimm5[4:0] :: rs1[4:0] :: 3'b011 :: rd[4:0] :: 7'b0101011;
+            assembly: {"seal5.cv.clip", "{name(rd)}, {name(rs1)}, {Iuimm5}"};
+            behavior: {
+                {
+                    signed<32> a = (signed<32>)((Iuimm5) ? (-(((unsigned<1>)1) << ((Iuimm5) - (1)))) : (-1));
+                    signed<32> b = (signed<32>)((Iuimm5) ? ((((unsigned<1>)1) << ((Iuimm5) - (1))) - (1)) : (0));
+                    signed<32> value = (((signed<32>)(X[rs1])) < (a)) ? (a) : ((signed<32>)(X[rs1]));
+                    X[rd] = (unsigned<32>)(((value) > (b)) ? (b) : (value));
+                }
+            }
+        }
+SEAL5_CV_CLIPU [[has_side_effects]] [[llvm_instr="SEAL5_CV_CLIPU"]] {
+            operands: {
+                unsigned<5> rd [[is_reg]] [[out]];
+                unsigned<5> rs1 [[is_reg]] [[in]];
+                unsigned<5> Iuimm5 [[is_imm]] [[in]] [[is_unroll_imm]] [[llvm_type=seal5_uimm5]];
+            }
+            encoding: 7'b0111001 :: Iuimm5[4:0] :: rs1[4:0] :: 3'b011 :: rd[4:0] :: 7'b0101011;
+            assembly: {"seal5.cv.clipu", "{name(rd)}, {name(rs1)}, {Iuimm5}"};
+            behavior: {
+                {
+                    signed<32> a = 0;
+                    signed<32> b = (signed<32>)((Iuimm5) ? ((((unsigned<1>)1) << ((Iuimm5) - (1))) - (1)) : (0));
+                    signed<32> value = (((signed<32>)(X[rs1])) < (a)) ? (a) : ((signed<32>)(X[rs1]));
+                    X[rd] = (unsigned<32>)(((value) > (b)) ? (b) : (value));
+                }
+            }
+        }
+SEAL5_CV_SUBRN [[has_side_effects]] [[llvm_instr="SEAL5_CV_SUBRN"]] {
+            operands: {
+                unsigned<5> rd [[is_reg]] [[out]];
+                unsigned<5> rs1 [[is_reg]] [[in]];
+                unsigned<5> rs2 [[is_reg]] [[in]];
+                unsigned<5> Luimm5 [[is_imm]] [[in]] [[is_unroll_imm]] [[llvm_type=seal5_uimm5]];
+            }
+            encoding: 2'b10 :: Luimm5[4:0] :: rs2[4:0] :: rs1[4:0] :: 3'b011 :: rd[4:0] :: 7'b1011011;
+            assembly: {"seal5.cv.subRN", "{name(rd)}, {name(rs1)}, {name(rs2)}, {Luimm5}"};
+            behavior: {
+                {
+                    unsigned<32> one = 1;
+                    X[rd] = (unsigned<32>)(((signed<32>)(((signed<32>)((X[rs1]) - (X[rs2]))) + (((one) << (Luimm5)) >> (1)))) >> (Luimm5));
+                }
+            }
+        }
+SEAL5_CV_SUBURN [[has_side_effects]] [[llvm_instr="SEAL5_CV_SUBURN"]] {
+            operands: {
+                unsigned<5> rd [[is_reg]] [[out]];
+                unsigned<5> rs1 [[is_reg]] [[in]];
+                unsigned<5> rs2 [[is_reg]] [[in]];
+                unsigned<5> Luimm5 [[is_imm]] [[in]] [[is_unroll_imm]] [[llvm_type=seal5_uimm5]];
+            }
+            encoding: 2'b11 :: Luimm5[4:0] :: rs2[4:0] :: rs1[4:0] :: 3'b011 :: rd[4:0] :: 7'b1011011;
+            assembly: {"seal5.cv.subuRN", "{name(rd)}, {name(rs1)}, {name(rs2)}, {Luimm5}"};
+            behavior: {
+                {
+                    unsigned<32> one = 1;
+                    X[rd] = ((unsigned<32>)(((unsigned<32>)((X[rs1]) - (X[rs2]))) + (((one) << (Luimm5)) >> (1)))) >> (Luimm5);
+                }
+            }
+        }
+SEAL5_CV_ROR [[has_side_effects]] [[llvm_instr="SEAL5_CV_ROR"]] {
+            operands: {
+                unsigned<5> rd [[is_reg]] [[out]];
+                unsigned<5> rs1 [[is_reg]] [[in]];
+                unsigned<5> rs2 [[is_reg]] [[in]];
+            }
+            encoding: 7'b0100000 :: rs2[4:0] :: rs1[4:0] :: 3'b011 :: rd[4:0] :: 7'b0101011;
+            assembly: {"seal5.cv.ror", "{name(rd)}, {name(rs1)}, {name(rs2)}"};
+            behavior: {
+                {
+                    unsigned<5> shift = X[rs2][(4):(0)];
+                    if ((shift) == (0)) {
+                        X[rd] = X[rs1];
+                    }
+                    else {
+                        X[rd] = ((X[rs1]) >> (shift)) | ((X[rs1]) << ((32) - (shift)));
+                    }
+                }
+            }
+        }
+    }
+}

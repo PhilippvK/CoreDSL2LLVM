@@ -10,13 +10,17 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/CodeGen/GlobalISel/PatternGen.h"
+#include "ScalarPatternCanonicalization.h"
+#include "ScalarDAGPattern.h"
 #include "../../../tools/pattern-gen/lib/InstrInfo.hpp"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Analysis/LazyBlockFrequencyInfo.h"
 #include "llvm/Analysis/ProfileSummaryInfo.h"
 #include "llvm/CodeGen/GlobalISel/GISelValueTracking.h"
+#include "llvm/CodeGen/GlobalISel/GenericMachineInstrs.h"
 #include "llvm/CodeGen/GlobalISel/InstructionSelector.h"
 #include "llvm/CodeGen/GlobalISel/LegalizerInfo.h"
 #include "llvm/CodeGen/GlobalISel/Utils.h"
@@ -36,6 +40,7 @@
 #include "llvm/Config/config.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/InstrTypes.h"
+#include "llvm/IR/IntrinsicsRISCV.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/CodeGenCoverage.h"
@@ -45,7 +50,10 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Transforms/Utils/PredicateInfo.h"
+#include <algorithm>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -53,6 +61,13 @@
 #define DEBUG_TYPE "pattern-gen"
 
 using namespace llvm;
+
+static cl::opt<unsigned> MaxCanonicalCommutativeNodes(
+    "patterngen-max-canonical-commutative-nodes", cl::Hidden, cl::init(8),
+    cl::desc("Maximum nonconstant commutative nodes in an additional scalar "
+             "pattern"));
+
+
 
 STATISTIC(PatternGenNumInstructionsProcessed, "Processed instructions");
 STATISTIC(PatternGenNumInstructionsFailing, "Failing instructions");
@@ -66,7 +81,10 @@ STATISTIC(PatternGenNumErrorFormatImm, "Errors of type: FORMAT_IMM");
 STATISTIC(PatternGenNumErrorFormat, "Errors of type: FORMAT");
 STATISTIC(PatternGenNumErrorMultipleStores, "Errors of type: MULTIPLE STORES");
 STATISTIC(PatternGenNumErrorUnusedOperand, "Errors of type: UNUSED_OPERAND");
-STATISTIC(PatternGenNumErrorOperandMissmatch, "Errors of type: OPERAND_MISSMATCH");
+STATISTIC(PatternGenNumConstantSpecializationsSkipped,
+          "Constant-result specializations skipped");
+STATISTIC(PatternGenNumErrorOperandMissmatch,
+          "Errors of type: OPERAND_MISSMATCH");
 
 #ifdef LLVM_GISEL_COV_PREFIX
 static cl::opt<std::string>
@@ -78,8 +96,10 @@ static const std::string CoveragePrefix;
 #endif
 
 std::ostream *PatternGenArgs::OutStream = nullptr;
+std::ostream *PatternGenArgs::OutStreamGISelTable = nullptr;
 std::vector<CDSLInstr> const *PatternGenArgs::Instrs = nullptr;
 PGArgsStruct PatternGenArgs::Args;
+bool PatternGenArgs::Failed = false;
 
 struct PatternArg {
   std::string ArgTypeStr;
@@ -97,6 +117,7 @@ static SmallVector<PatternArg, 8> PatternArgs;
 static bool HasSideEffects = 0;  // TODO: get from parser attrs
 static bool MayLoad = 0;
 static bool MayStore = 0;
+static bool IsBranch = 0;
 
 static uint64_t XLen;
 static std::string RegT;
@@ -231,7 +252,8 @@ struct PatternNode {
     PN_Load,
     PN_Select,
     PN_Cast,
-    PN_Store
+    PN_Store,
+    PN_Branch
   };
 
 private:
@@ -541,7 +563,14 @@ struct CompareNode : public BinopNode {
               std::unique_ptr<PatternNode> Left,
               std::unique_ptr<PatternNode> Right)
       : BinopNode(Type, ISD::SETCC, std::move(Left), std::move(Right)),
-        Cond(Cond) {}
+        Cond(Cond) {
+    // The ordinary GlobalISel importer matches comparison operands in order.
+    // Put condition immediates on the right, as LLVM does in generated code.
+    if (this->Left->IsImm && !this->Right->IsImm) {
+      std::swap(this->Left, this->Right);
+      this->Cond = CmpInst::getSwappedPredicate(Cond);
+    }
+  }
 
   std::string patternString() override {
     std::string TypeStr = lltToString(Type);
@@ -604,6 +633,7 @@ struct UnopNode : public PatternNode {
   std::string patternString() override {
     static const std::unordered_map<int, std::string> UnopStr = {
         {TargetOpcode::G_ANYEXT, "anyext"},
+        {TargetOpcode::G_SPLAT_VECTOR, "splat_vector"},
         {TargetOpcode::G_SEXT, "sext"},
         {TargetOpcode::G_ZEXT, "zext"},
         {TargetOpcode::G_VECREDUCE_ADD, "vecreduce_add"},
@@ -619,6 +649,10 @@ struct UnopNode : public PatternNode {
         {TargetOpcode::G_ABS, "abs"}};
 
     std::string TypeStr = lltToString(Type);
+
+    if (Op == TargetOpcode::G_SPLAT_VECTOR)
+      return "(" + TypeStr + " (splat_vector (" + lltToString(Operand->Type) +
+             " " + Operand->patternString() + ")))";
 
     // ignore bitcast ops for now
     if ((Op == TargetOpcode::G_BITCAST) || (Op == TargetOpcode::G_CONSTANT_FOLD_BARRIER))
@@ -765,6 +799,191 @@ struct CastNode : public PatternNode {
   static bool classof(const PatternNode *p) { return p->getKind() == PN_Cast; }
 };
 
+// Preserve the original extraction tree and emit equivalent post-combine forms.
+// Unsupported and non-scalar nodes are opaque, so their semantics and types
+// cannot be accidentally changed by scalar demanded-bit simplifications.
+static patterngen::ScalarPattern scalarPattern(PatternNode *N) {
+  using P = patterngen::ScalarPattern;
+  if (N->Type != LLT::scalar(32))
+    return P::leaf(N->patternString());
+  if (auto *C = dyn_cast<ConstantNode>(N))
+    return P::constant(uint32_t(C->Constant));
+  if (isa<RegisterNode>(N))
+    return P::input(N->patternString());
+  if (auto *C = dyn_cast<CastNode>(N)) {
+    if (C->Type == C->Value->Type)
+      return scalarPattern(C->Value.get());
+  }
+  if (auto *B = dyn_cast<BinopNode>(N)) {
+    if (B->Op == ISD::SETCC) {
+      auto *C = static_cast<CompareNode *>(B);
+      return P::operation("setcc", {scalarPattern(B->Left.get()),
+                                    scalarPattern(B->Right.get()),
+                                    P::leaf(CmpStr.at(C->Cond))});
+    }
+    static const std::unordered_map<int, std::string> Names = {
+        {TargetOpcode::G_AND, "and"}, {TargetOpcode::G_OR, "or"},
+        {TargetOpcode::G_XOR, "xor"}, {TargetOpcode::G_ADD, "add"},
+        {TargetOpcode::G_SUB, "sub"}, {TargetOpcode::G_MUL, "mul"},
+        {TargetOpcode::G_SHL, "shl"}, {TargetOpcode::G_LSHR, "srl"},
+        {TargetOpcode::G_ASHR, "sra"}};
+    auto I = Names.find(B->Op);
+    if (I != Names.end())
+      return P::operation(I->second, {scalarPattern(B->Left.get()),
+                                      scalarPattern(B->Right.get())});
+  }
+  if (auto *T = dyn_cast<TernopNode>(N)) {
+    if (T->Op == TargetOpcode::G_SELECT)
+      return P::operation("select", {scalarPattern(T->First.get()),
+                                     scalarPattern(T->Second.get()),
+                                     scalarPattern(T->Third.get())});
+  }
+  return P::leaf(N->patternString());
+}
+
+// Return equivalent scalar clamp trees only when the bounds are ordered.
+// The optimizer may interchange signed/unsigned min for nonnegative operands;
+// source-level min(max()) and max(min()) also need separate TableGen rules.
+static std::vector<std::string> clampPatternVariants(PatternNode *Root) {
+  auto Unwrap = [](PatternNode *N) {
+    while (auto *Cast = dyn_cast<CastNode>(N)) {
+      if (Cast->Type != Cast->Value->Type)
+        break;
+      N = Cast->Value.get();
+    }
+    return N;
+  };
+  Root = Unwrap(Root);
+  if (Root->Type != LLT::scalar(32))
+    return {};
+  auto Constant = [&](PatternNode *N) -> std::optional<int32_t> {
+    if (auto *C = dyn_cast<ConstantNode>(Unwrap(N));
+        C && C->Type == LLT::scalar(32))
+      return static_cast<int32_t>(C->Constant);
+    return std::nullopt;
+  };
+  auto Nonnegative = [&](PatternNode *N) {
+    if (auto C = Constant(N))
+      return *C >= 0;
+    auto *B = dyn_cast<BinopNode>(Unwrap(N));
+    if (!B || B->Op != TargetOpcode::G_AND)
+      return false;
+    auto L = Constant(B->Left.get()), R = Constant(B->Right.get());
+    return (L && *L >= 0) || (R && *R >= 0);
+  };
+
+  auto *Outer = dyn_cast<BinopNode>(Root);
+  if (!Outer)
+    return {};
+  PatternNode *Value = nullptr;
+  std::string Lower, Upper;
+  bool UnsignedMin = false;
+  if (Outer->Op == TargetOpcode::G_SMIN ||
+      Outer->Op == TargetOpcode::G_UMIN) {
+    auto *Inner = dyn_cast<BinopNode>(Unwrap(Outer->Left.get()));
+    if (!Inner || Inner->Op != TargetOpcode::G_SMAX)
+      return {};
+    auto *L = Unwrap(Inner->Right.get());
+    auto *H = Unwrap(Outer->Right.get());
+    auto LC = Constant(L), HC = Constant(H);
+    bool Ordered = LC && HC && *LC <= *HC;
+    if (LC && *LC == 0 && Nonnegative(H))
+      Ordered = true;
+    if (auto *Not = dyn_cast<BinopNode>(L);
+        Not && Not->Op == TargetOpcode::G_XOR &&
+        Constant(Not->Right.get()) == std::optional<int32_t>(-1) &&
+        Unwrap(Not->Left.get())->patternString() == H->patternString() &&
+        Nonnegative(H))
+      Ordered = true;
+    if (!Ordered || (Outer->Op == TargetOpcode::G_UMIN &&
+                     (!LC || *LC < 0 || !Nonnegative(H))))
+      return {};
+    Value = Inner->Left.get();
+    Lower = L->patternString();
+    Upper = H->patternString();
+    UnsignedMin = LC && *LC >= 0 && Nonnegative(H);
+  } else if (Outer->Op == TargetOpcode::G_ASHR &&
+             Constant(Outer->Right.get()) == std::optional<int32_t>(31)) {
+    // Arithmetic sign replication is clamp(x, -1, 0).
+    Value = Outer->Left.get();
+    Lower = "(i32 -1)";
+    Upper = "(i32 0)";
+  } else if (Outer->Op == ISD::SETCC &&
+             static_cast<CompareNode *>(Outer)->Cond == CmpInst::ICMP_SGT &&
+             Constant(Outer->Right.get()) == std::optional<int32_t>(0)) {
+    // A word-sized signed-positive predicate is clamp(x, 0, 1).
+    Value = Outer->Left.get();
+    Lower = "(i32 0)";
+    Upper = "(i32 1)";
+    UnsignedMin = true;
+  } else {
+    return {};
+  }
+  std::string V = Value->patternString();
+  std::vector<std::string> Variants = {
+      "(smin (smax " + V + ", " + Lower + "), " + Upper + ")",
+      "(smax (smin " + V + ", " + Upper + "), " + Lower + ")"};
+  if (UnsignedMin)
+    Variants.push_back("(umin (smax " + V + ", " + Lower + "), " + Upper + ")");
+  Variants.erase(std::remove(Variants.begin(), Variants.end(),
+                             Root->patternString()),
+                 Variants.end());
+  return Variants;
+}
+
+// A rotate is the identity when its count modulo the word width is zero.
+// Require the same value and count in both arms before removing the guard.
+static std::vector<std::string> rotatePatternVariants(PatternNode *Root) {
+  auto *Select = dyn_cast<TernopNode>(Root);
+  if (!Select || Select->Op != TargetOpcode::G_SELECT ||
+      Select->Type != LLT::scalar(32))
+    return {};
+  auto *Cmp = dyn_cast<BinopNode>(Select->First.get());
+  auto *Rotate = dyn_cast<BinopNode>(Select->Third.get());
+  if (!Cmp || Cmp->Op != ISD::SETCC ||
+      static_cast<CompareNode *>(Cmp)->Cond != CmpInst::ICMP_EQ ||
+      !Rotate || Rotate->Op != TargetOpcode::G_ROTR ||
+      Rotate->Type != LLT::scalar(32))
+    return {};
+  auto *Mask = dyn_cast<BinopNode>(Cmp->Left.get());
+  auto *Zero = dyn_cast<ConstantNode>(Cmp->Right.get());
+  if (!Mask || Mask->Op != TargetOpcode::G_AND ||
+      Mask->Type != LLT::scalar(32) || !Zero || Zero->Constant != 0)
+    return {};
+  auto *WidthMask = dyn_cast<ConstantNode>(Mask->Right.get());
+  if (!WidthMask || WidthMask->Constant != 31 ||
+      Mask->Left->patternString() != Rotate->Right->patternString() ||
+      Select->Second->patternString() != Rotate->Left->patternString())
+    return {};
+  return {Rotate->patternString()};
+}
+
+// Wrapping rounded subtraction can be written either as (a + round) - b
+// or (a - b) + round. Keep both trees when normalization is specialized.
+static std::vector<std::string> roundedArithmeticPatternVariants(PatternNode *Root) {
+  auto *Shift = dyn_cast<BinopNode>(Root);
+  if (!Shift || Shift->Type != LLT::scalar(32) ||
+      (Shift->Op != TargetOpcode::G_ASHR && Shift->Op != TargetOpcode::G_LSHR))
+    return {};
+  auto *Count = dyn_cast<ConstantNode>(Shift->Right.get());
+  auto *Sub = dyn_cast<BinopNode>(Shift->Left.get());
+  if (!Count || Count->Type != LLT::scalar(32) || Count->Constant == 0 ||
+      Count->Constant > 31 || !Sub || Sub->Op != TargetOpcode::G_SUB ||
+      Sub->Type != LLT::scalar(32))
+    return {};
+  auto *Add = dyn_cast<BinopNode>(Sub->Left.get());
+  if (!Add || Add->Op != TargetOpcode::G_ADD || Add->Type != LLT::scalar(32))
+    return {};
+  auto *Round = dyn_cast<ConstantNode>(Add->Right.get());
+  if (!Round || Round->Type != LLT::scalar(32) ||
+      Round->Constant != (uint64_t(1) << (Count->Constant - 1)))
+    return {};
+  std::string Op = Shift->Op == TargetOpcode::G_ASHR ? "sra" : "srl";
+  return {"(" + Op + " (add (sub " + Add->Left->patternString() + ", " +
+          Sub->Right->patternString() + "), " + Round->patternString() + "), " +
+          Count->patternString() + ")"};
+}
+
 struct StoreNode : public PatternNode {
   std::unique_ptr<PatternNode> Value;
   std::unique_ptr<PatternNode> Addr;
@@ -790,7 +1009,18 @@ struct StoreNode : public PatternNode {
     abort();
   }
 
-  static bool classof(const PatternNode *p) { return p->getKind() == PN_Cast; }
+  static bool classof(const PatternNode *p) { return p->getKind() == PN_Store; }
+};
+
+struct BranchNode : public PatternNode {
+  std::unique_ptr<PatternNode> Condition;
+  std::string Target;
+  BranchNode(std::unique_ptr<PatternNode> Condition, std::string Target)
+      : PatternNode(PN_Branch, LLT(), false), Condition(std::move(Condition)),
+        Target(std::move(Target)) {}
+  std::string patternString() override {
+    return "(brcond " + Condition->patternString() + ", bb:$" + Target + ")";
+  }
 };
 
 using PatternOrError = std::pair<PatternError, std::unique_ptr<PatternNode>>;
@@ -928,13 +1158,20 @@ static int getArgIdx(MachineRegisterInfo &MRI, Register Reg) {
 
   if (It == MRI.livein_end())
     return -1;
-  return It - MRI.livein_begin();
+  unsigned ArgIdx = It - MRI.livein_begin();
+  for (unsigned I = 0; I < CurInstr->fields.size() - 1; ++I) {
+    if (CurInstr->fields[I].fixedImm)
+      continue;
+    if (ArgIdx-- == 0)
+      return I;
+  }
+  return -1;
 }
 
 static CDSLInstr::Field const *getArgField(MachineRegisterInfo &MRI,
                                            Register Reg) {
   uint Idx = getArgIdx(MRI, Reg);
-  if (Idx > CurInstr->fields.size())
+  if (Idx >= CurInstr->fields.size() - 1)
     return nullptr;
   return &CurInstr->fields[Idx];
 }
@@ -1030,6 +1267,12 @@ static PatternOrError traverseRegLoad(MachineRegisterInfo &MRI,
 
   bool SizeMismatch = (int)Type.getSizeInBits() != ReadSize;
 
+  // Widened any-extending loads still read the addressed register lane.
+  if (Cur.getOpcode() == TargetOpcode::G_LOAD && SizeMismatch && ReadOffset) {
+    Node = std::make_unique<BinopNode>(
+        Type, TargetOpcode::G_LSHR, std::move(Node),
+        std::make_unique<ConstantNode>(Type, ReadOffset * 8));
+  }
   if (Cur.getOpcode() == TargetOpcode::G_ZEXTLOAD && SizeMismatch) {
     if (ReadOffset != 0)
       Node = std::make_unique<BinopNode>(
@@ -1102,13 +1345,38 @@ static PatternOrError traverse(MachineRegisterInfo &MRI, MachineInstr &Cur) {
       return std::make_pair(Err, nullptr);
 
     assert(Cur.getOperand(0).isReg() && "expected register");
+    LLT Type = MRI.getType(Cur.getOperand(0).getReg());
+    unsigned Opcode = Cur.getOpcode();
+    if (Opcode == TargetOpcode::G_PTR_ADD && !NodeR->IsImm) {
+      // Match the selector's early lowering of variable pointer offsets.
+      // Immediate offsets retain ptradd for native base+offset folding.
+      Opcode = TargetOpcode::G_ADD;
+      Type = LLT::scalar(XLen);
+      while (auto *Cast = dyn_cast<CastNode>(NodeL.get())) {
+        if (!Cast->Type.isPointer())
+          break;
+        auto Value = std::move(Cast->Value);
+        NodeL = std::move(Value);
+      }
+      if (NodeL->Type.isPointer())
+        NodeL->Type = Type;
+    }
+    // Erasing a non-register bitcast must not produce a scalar bitwise
+    // pattern with a vector operand (e.g. i32 AND a v4i8 splat). Such trees
+    // cannot be typed by TableGen. Keep these unsupported until the cast can
+    // be represented rather than emitting a malformed selection rule.
+    if ((Opcode == TargetOpcode::G_AND || Opcode == TargetOpcode::G_OR ||
+         Opcode == TargetOpcode::G_XOR) && Type.isScalar() &&
+        (NodeL->Type.isVector() || NodeR->Type.isVector()))
+      return pError(FORMAT, &Cur);
+
     auto Node = std::make_unique<BinopNode>(
-        MRI.getType(Cur.getOperand(0).getReg()), Cur.getOpcode(),
-        std::move(NodeL), std::move(NodeR));
+        Type, Opcode, std::move(NodeL), std::move(NodeR));
 
     return std::make_pair(SUCCESS, std::move(Node));
   }
   case TargetOpcode::G_CONSTANT_FOLD_BARRIER:
+  case TargetOpcode::G_SPLAT_VECTOR:
   case TargetOpcode::G_ANYEXT:
   case TargetOpcode::G_SEXT:
   case TargetOpcode::G_ZEXT:
@@ -1168,9 +1436,13 @@ static PatternOrError traverse(MachineRegisterInfo &MRI, MachineInstr &Cur) {
       return std::make_pair(PatternError(FORMAT_LOAD, &Cur), nullptr);
     auto *AddrI = Addr->getParent();
 
-    if (AddrI->getOpcode() == TargetOpcode::G_INTTOPTR)
+    auto [Error, Node] = traverseRegLoad(MRI, Cur, ReadSize, AddrI);
+    if (!Error)
+      return PPattern(std::move(Node));
+    if (AddrI->getOpcode() == TargetOpcode::G_INTTOPTR ||
+        AddrI->getOpcode() == TargetOpcode::G_PTR_ADD)
       return traverseMemLoad(MRI, Cur, ReadSize, AddrI);
-    return traverseRegLoad(MRI, Cur, ReadSize, AddrI);
+    return PError(Error);
   }
   case TargetOpcode::G_CONSTANT: {
     auto *Imm = Cur.getOperand(1).getCImm();
@@ -1207,6 +1479,8 @@ static PatternOrError traverse(MachineRegisterInfo &MRI, MachineInstr &Cur) {
     if (Reg.isPhysical()) {
       auto [Idx, Field] = getArgInfo(MRI, Reg);
 
+      if (Field == nullptr)
+        return std::make_pair(FORMAT_IMM, nullptr);
       PatternArgs[Idx].In = true;
       PatternArgs[Idx].Llt = LLT();
       PatternArgs[Idx].ArgTypeStr =
@@ -1347,6 +1621,22 @@ static PatternOrError traverseMemStore(LLT Type, MachineRegisterInfo &MRI,
   auto ValueP = traverse(MRI, ValMI);
   if (ValueP.first)
     return PError(ValueP.first);
+  // A low-bit register slice may be parsed as a narrow load directly from
+  // the register argument, rather than an XLEN load followed by G_TRUNC.
+  // A truncstore consumes the full register and observes only these low bits.
+  if (auto *Reg = dyn_cast<RegisterNode>(ValueP.second.get());
+      Reg && !Reg->IsImm && Reg->Type.isScalar() &&
+      Reg->Type.getSizeInBits() < XLen) {
+    if (ValMI.getOpcode() != TargetOpcode::G_LOAD)
+      return pError(FORMAT_LOAD, &ValMI);
+    auto *Address = MRI.getVRegDef(ValMI.getOperand(1).getReg());
+    if (!Address || Address->getOpcode() != TargetOpcode::COPY)
+      return pError(FORMAT_LOAD, &ValMI);
+    Reg->Type = LLT::scalar(XLen);
+    Reg->Size = XLen;
+    PatternArgs[Reg->RegIdx].Llt = Reg->Type;
+    PatternArgs[Reg->RegIdx].ArgTypeStr = lltToRegTypeStr(Reg->Type);
+  }
   auto AddrP = traverse(MRI, Addr);
   if (AddrP.first)
     return PError(AddrP.first);
@@ -1398,13 +1688,48 @@ static PatternOrError generatePattern(MachineFunction &MF) {
   auto Instrs = BB.instr_rbegin();
   auto InstrsEnd = BB.instr_rend();
 
-  // We expect the pattern block to end with a return immediately preceeded by a
-  // store which stores the destination register value.
+  // Semantic functions end in a return and one observable store or branch.
   if (Instrs == InstrsEnd || !Instrs->isReturn())
+    return PError(FORMAT_RETURN);
+  ++Instrs;
+  if (Instrs == InstrsEnd)
     return PError(FORMAT_STORE);
-  Instrs++;
-  if (Instrs == InstrsEnd || Instrs->getOpcode() != TargetOpcode::G_STORE)
-    return PError(FORMAT_STORE);
+
+  if (Instrs->getOpcode() == TargetOpcode::G_INTRINSIC_W_SIDE_EFFECTS &&
+      cast<GIntrinsic>(*Instrs).getIntrinsicID() ==
+          Intrinsic::riscv_pg_branch) {
+    const CDSLInstr::Field *Target = nullptr;
+    for (const auto &Field : CurInstr->fields)
+      if (Field.type & CDSLInstr::BRANCH_OFFS) {
+        if (Target || Field.fixedImm)
+          return pError(FORMAT_IMM, &*Instrs);
+        Target = &Field;
+      }
+    if (!Target)
+      return pError(FORMAT_IMM, &*Instrs);
+    auto *Cond = MRI.getVRegDef(Instrs->getOperand(2).getReg());
+    if (!Cond)
+      return pError(FORMAT, &*Instrs);
+    auto [Err, Node] = traverse(MRI, *Cond);
+    if (Err)
+      return PError(Err);
+    // Folding other observable writes into a branch needs a multi-root matcher.
+    for (auto It = std::next(Instrs); It != InstrsEnd; ++It)
+      if (It->mayStore() || It->hasUnmodeledSideEffects())
+        return pError(MULTIPLE_STORES, &*It);
+    // Branch on a nonzero value; comparisons already produce a boolean.
+    if (!(isa<BinopNode>(Node) && cast<BinopNode>(*Node).Op == ISD::SETCC)) {
+      LLT Type = Node->Type;
+      Node = std::make_unique<CompareNode>(
+          LLT::scalar(XLen), CmpInst::ICMP_NE, std::move(Node),
+          std::make_unique<ConstantNode>(Type, 0));
+    }
+    IsBranch = true;
+    return PPattern(std::make_unique<BranchNode>(std::move(Node),
+                                                 std::string(Target->ident)));
+  }
+  if (Instrs->getOpcode() != TargetOpcode::G_STORE)
+    return pError(FORMAT_STORE, &*Instrs);
 
   auto Result = traverseStore(MRI, *Instrs);
   // Return on error
@@ -1414,7 +1739,7 @@ static PatternOrError generatePattern(MachineFunction &MF) {
   Instrs++;
 
   for (; Instrs != InstrsEnd; Instrs++)
-    if (Instrs->getOpcode() == TargetOpcode::G_STORE) {
+    if (Instrs->mayStore() || Instrs->hasUnmodeledSideEffects()) {
       MachineInstr &MI = *Instrs;
       return pError(PatternErrorT::MULTIPLE_STORES, &MI);
     }
@@ -1423,25 +1748,46 @@ static PatternOrError generatePattern(MachineFunction &MF) {
 }
 
 bool PatternGen::runOnMachineFunction(MachineFunction &MF) {
+  if (PatternGenArgs::Args.GISelTableBackend)
+    return runGISelTable(MF);
+
+  bool Generated = false;
+  auto Cleanup = make_scope_exit([&] {
+    if (!Generated)
+      PatternGenArgs::Failed = true;
+    // No semantic instruction, including an extraction-only intrinsic, may
+    // reach the native instruction selector after success or failure.
+    for (auto &MBB : MF)
+      MBB.clear();
+  });
 
   // for convenience
   XLen = PatternGenArgs::Args.Is64Bit ? 64 : 32;
   RegT = PatternGenArgs::Args.Is64Bit ? "i64" : "i32";
   MayLoad = 0;
   MayStore = 0;
+  IsBranch = 0;
 
   if (PatternGenArgs::Args.DumpMIR) {
-    LLVM_DEBUG(MF.dump());
+    MF.print(errs());
   }
 
-  std::string InstName = MF.getName().str().substr(4);
+  std::string InstName = MF.getName().starts_with("impl")
+                             ? MF.getName().drop_front(4).str()
+                             : MF.getName().str();
   ++PatternGenNumInstructionsProcessed;
   {
     auto It = std::find_if(
         PatternGenArgs::Instrs->begin(), PatternGenArgs::Instrs->end(),
         [&](CDSLInstr const &Inst) { return Inst.name == InstName; });
-    assert(It != PatternGenArgs::Instrs->end() &&
-           "implementation function without instruction definition");
+    if (It == PatternGenArgs::Instrs->end()) {
+      errs() << "Pattern Generation failed for " << MF.getName()
+             << ": implementation/helper function without instruction definition; "
+                "IR optimization may be required\n";
+      ++PatternGenNumInstructionsFailing;
+      ++PatternGenNumPatternsFailing;
+      return true;
+    }
     CurInstr = It.base();
   }
   std::string InstMnemonic = CurInstr->mnemonic;
@@ -1453,6 +1799,11 @@ bool PatternGen::runOnMachineFunction(MachineFunction &MF) {
   // about parameters that may be found during pattern gen.
   PatternArgs.clear();
   PatternArgs.append(CurInstr->fields.size(), PatternArg());
+  for (unsigned I = 0; I < CurInstr->fields.size() - 1; ++I)
+    if (CurInstr->fields[I].type & CDSLInstr::BRANCH_OFFS) {
+      PatternArgs[I].In = true;
+      PatternArgs[I].ArgTypeStr = "patterngen_btarget";
+    }
 
   auto [Err, Node] = generatePattern(MF);
   if (Err) {
@@ -1468,10 +1819,66 @@ bool PatternGen::runOnMachineFunction(MachineFunction &MF) {
     return true;
   }
 
+  // A constant-only specialization has no source register to bind. Keep the
+  // other variants instead of treating this expected optimization as failure.
+  if (!MayLoad && !MayStore && !IsBranch && isa<ConstantNode>(Node.get()) &&
+      llvm::any_of(CurInstr->fields,
+                   [](const auto &Field) { return Field.fixedImm.has_value(); })) {
+    outs() << "Skipped constant specialization for " << InstName << '\n';
+    ++PatternGenNumConstantSpecializationsSkipped;
+    Generated = true;
+    return true;
+  }
+
   LLT OutType = LLT();
   std::string OutsString;
   std::string InsString;
+  std::string PatternDstOps;
+  std::string BranchOperand;
+  std::string BranchPatternOperand;
   for (size_t I = 0; I < CurInstr->fields.size() - 1; I++) {
+    const auto &Field = CurInstr->fields[I];
+    if (IsBranch && (Field.type & CDSLInstr::BRANCH_OFFS)) {
+      if (Field.len != 13 || !(Field.type & CDSLInstr::SIGNED)) {
+        errs() << "Pattern Generation failed for " << MF.getName()
+               << ": branch offset must be signed<13>\n";
+        return true;
+      }
+      // The MC branch fixup uses the standard B-format displacement layout.
+      static constexpr unsigned DestBits[] = {0,  8,  9,  10, 11, 25, 26,
+                                              27, 28, 29, 30, 7,  31};
+      unsigned Seen = 0;
+      bool ValidLayout = true;
+      for (const auto &Frag : CurInstr->frags) {
+        if (Frag.idx != I)
+          continue;
+        for (unsigned Bit = 0; Bit < Frag.len; ++Bit) {
+          unsigned Source = Frag.srcOffset + Bit;
+          if (Source == 0 || Source > 12 ||
+              DestBits[Source] != Frag.dstOffset + Bit ||
+              (Seen & (1u << Source))) {
+            ValidLayout = false;
+            break;
+          }
+          Seen |= 1u << Source;
+        }
+      }
+      if (!ValidLayout || Seen != 0x1ffe) {
+        errs() << "Pattern Generation failed for " << MF.getName()
+               << ": branch offset must use the RISC-V B-format bit layout\n";
+        return true;
+      }
+      BranchOperand = "patterngen_btarget:$" + std::string(Field.ident) + ", ";
+      BranchPatternOperand = "bb:$" + std::string(Field.ident) + ", ";
+      continue;
+    }
+    if (Field.fixedImm) {
+      InsString += makeImmTypeStr(Field.len, Field.type & CDSLInstr::SIGNED,
+                                  Field.llvm_type) +
+                   ":$" + std::string(Field.ident) + ", ";
+      PatternDstOps += std::to_string(*Field.fixedImm) + ", ";
+      continue;
+    }
     // handle unused operands
     if (!PatternArgs[I].In && !PatternArgs[I].Out) {
         llvm::errs() << "Pattern Generation failed for " << MF.getName() << ": "
@@ -1495,8 +1902,10 @@ bool PatternGen::runOnMachineFunction(MachineFunction &MF) {
     }
 
     if (PatternArgs[I].In) {
-      InsString += PatternArgs[I].ArgTypeStr + ":$" +
-                   std::string(CurInstr->fields[I].ident) + ", ";
+      std::string Op = PatternArgs[I].ArgTypeStr + ":$" +
+                       std::string(CurInstr->fields[I].ident) + ", ";
+      InsString += Op;
+      PatternDstOps += Op;
     }
     if (PatternArgs[I].Out) {
       bool IO = PatternArgs[I].In;
@@ -1509,55 +1918,243 @@ bool PatternGen::runOnMachineFunction(MachineFunction &MF) {
     }
   }
 
-  llvm::outs() << "Pattern for " << InstName << " [" << InstMnemonic << "]: " << Node->patternString()
-               << '\n';
+  InsString += BranchOperand;
+  PatternDstOps += BranchPatternOperand;
+  llvm::outs() << "Pattern for " << InstName << " [" << InstMnemonic
+               << "]: " << Node->patternString() << '\n';
   ++PatternGenNumPatternsGenerated;
 
 
   InsString = InsString.substr(0, InsString.size() - 2);
+  PatternDstOps = PatternDstOps.substr(0, PatternDstOps.size() - 2);
   OutsString = OutsString.substr(0, OutsString.size() - 2);
 
   auto &OutStream = *PatternGenArgs::OutStream;
 
-  OutStream << "let hasSideEffects = " + std::to_string((int)HasSideEffects) +
-                   ", mayLoad = " + std::to_string((int)MayLoad) +
-                   ", mayStore = " + std::to_string((int)MayStore) +
-                   ", "
-                   "isCodeGenOnly = 1";
+  std::string TargetDefName = InstNameO + "_";
+  if (EmittedInstructionDefs.insert(TargetDefName).second) {
+    OutStream << "let hasSideEffects = " + std::to_string((int)HasSideEffects) +
+                     ", mayLoad = " + std::to_string((int)MayLoad) +
+                     ", mayStore = " + std::to_string((int)MayStore) +
+                     ", isBranch = " + std::to_string((int)IsBranch) +
+                     ", isTerminator = " + std::to_string((int)IsBranch) +
+                     ", isCodeGenOnly = 1";
 
-  OutStream << ", Constraints = \"";
-  {
-    std::string Constr = "";
-    for (size_t I = 0; I < CurInstr->fields.size(); I++) {
-      auto const &Field = CurInstr->fields[I];
-      if (PatternArgs[I].In && PatternArgs[I].Out)
-        Constr += "$" + std::string(Field.ident) + " = $" +
-                  std::string(Field.ident) + "_wb, ";
+    if (IsBranch)
+      OutStream << ", Format = InstFormatB";
+    OutStream << ", Constraints = \"";
+    {
+      std::string Constr = "";
+      for (size_t I = 0; I < CurInstr->fields.size(); I++) {
+        auto const &Field = CurInstr->fields[I];
+        if (PatternArgs[I].In && PatternArgs[I].Out)
+          Constr += "$" + std::string(Field.ident) + " = $" +
+                    std::string(Field.ident) + "_wb, ";
+      }
+      Constr = Constr.substr(0, Constr.size() - 2);
+      OutStream << Constr;
     }
-    Constr = Constr.substr(0, Constr.size() - 2);
-    OutStream << Constr;
+    OutStream << "\" in ";
+    OutStream << "def " << TargetDefName << " : RVInst_" << InstNameO
+              << "<(outs " << OutsString << "), (ins " << InsString << ")>;\n";
   }
-  OutStream << "\" in ";
-  OutStream << "def " << InstName << "_ : RVInst_" << InstNameO << "<(outs "
-            << OutsString << "), (ins " << InsString << ")>;\n";
+
+  // Copy-only rules have no SelectionDAG operation to cover. Selecting one
+  // can replace a node by an instruction using its own result as input.
+  // In particular, immediate specialization can turn an extract/shift into
+  // the identity. Keep the instruction definition, but do not emit that rule.
+  PatternNode *ScalarRoot = Node.get();
+  while (auto *Cast = dyn_cast<CastNode>(ScalarRoot)) {
+    if (Cast->Type != Cast->Value->Type)
+      break;
+    ScalarRoot = Cast->Value.get();
+  }
+  if (!MayLoad && !MayStore && !IsBranch && isa<RegisterNode>(ScalarRoot) &&
+      !ScalarRoot->IsImm) {
+    --PatternGenNumPatternsGenerated;
+    outs() << "Skipping copy-only pattern for " << InstName << '\n';
+    Generated = true;
+    return true;
+  }
 
   std::string PatternStr = Node->patternString();
+  // Fold redundant constant masks before associative/commutative expansion.
+  // Retain every named operand; a constant/identity fold must not create an
+  // instruction pattern with unbound inputs.
+  if (!HasSideEffects && !MayLoad && !MayStore && !IsBranch && XLen == 32 &&
+      OutType == LLT::scalar(32)) {
+    auto Original = scalarPattern(Node.get());
+    auto Normalized = patterngen::normalizeScalarAndMasks(Original);
+    if (Normalized.str() != Original.str()) {
+      std::function<void(const patterngen::ScalarPattern &, StringSet<> &)>
+          CollectOperands =
+              [&](const patterngen::ScalarPattern &N, StringSet<> &Names) {
+                if (N.Args.empty() && N.Op.find('$') != std::string::npos)
+                  Names.insert(N.Op);
+                for (const auto &A : N.Args)
+                  CollectOperands(A, Names);
+              };
+      StringSet<> Required, Present;
+      CollectOperands(Original, Required);
+      CollectOperands(Normalized, Present);
+      if (Required.size() == Present.size() &&
+          llvm::all_of(Required, [&](const auto &I) {
+            return Present.contains(I.getKey());
+          }))
+        PatternStr = Normalized.str();
+    }
+  }
+  // Folding a shared load would introduce another memory access. In
+  // particular, duplicating a volatile read changes observable behavior.
+  if (MayLoad && !isa<LoadNode>(Node.get())) {
+    for (const char *Op : {"load", "sextloadi8", "sextloadi16", "sextloadi32",
+                           "zextloadi8", "zextloadi16", "zextloadi32"}) {
+      std::string Needle = "(" + std::string(Op) + " ";
+      if (PatternStr.find(Needle) == std::string::npos)
+        continue;
+      std::string Fragment = InstNameO + "_singleuse_" + Op;
+      if (EmittedInstructionDefs.insert(Fragment).second) {
+        // PatFrags have no Predicates field: declare the helper outside the
+        // instruction feature guard, then resume that guard for the rule.
+        const std::string &Predicates = PatternGenArgs::Args.Predicates;
+        if (!Predicates.empty())
+          OutStream << "}\n";
+        OutStream << "def " << Fragment
+                  << " : PatFrag<(ops node:$ptr), (" << Op
+                  << " node:$ptr)> { let HasOneUse = 1; }\n";
+        if (!Predicates.empty())
+          OutStream << "let Predicates = [" << Predicates << "] in {\n";
+      }
+      std::string Replacement = "(" + Fragment + " ";
+      size_t Pos = 0;
+      while ((Pos = PatternStr.find(Needle, Pos)) != std::string::npos) {
+        PatternStr.replace(Pos, Needle.size(), Replacement);
+        Pos += Replacement.size();
+      }
+    }
+  }
   std::string Code = "def : Pat<\n\t";
 
   if (OutType.isValid())
     Code += "(" + lltToString(OutType) + " " + PatternStr + "),\n\t(" +
-            InstName + "_ ";
+            TargetDefName + " ";
   else
-    Code += PatternStr + ",\n\t(" + InstName + "_ ";
+    Code += PatternStr + ",\n\t(" + TargetDefName + " ";
 
-  Code += InsString;
-  Code += ")>;";
+  Code += PatternDstOps;
+  Code += ")>";
+  // Address casts and pointer arithmetic lower to copies before selection.
+  // Match the underlying arithmetic while retaining GlobalISel folding checks.
+  if (MayLoad || MayStore)
+    Code += ", GISelFlags { let GIIgnoreCopies = 1; }";
+  else
+    Code += ";";
   OutStream << "\n" << Code << "\n\n";
 
-  // Delete all instructions to avoid match failures if patterns are not
-  // included
-  for (auto &MBB : MF)
-    MBB.clear();
+  // Comparison operands can be interchanged by vectorization or combining.
+  // The GlobalISel importer checks the predicate and operands in order.
+  if (OutType.isFixedVector() && OutType.getSizeInBits() == 32) {
+    auto *Cmp = dyn_cast<BinopNode>(Node.get());
+    if (Cmp && Cmp->Op == ISD::SETCC) {
+      auto *C = static_cast<CompareNode *>(Cmp);
+      std::string Swapped = "(" + lltToString(OutType) + " (setcc (" +
+          lltToString(C->Right->Type) + " " + C->Right->patternString() + "), (" +
+          lltToString(C->Left->Type) + " " + C->Left->patternString() + "), " +
+          CmpStr.at(CmpInst::getSwappedPredicate(C->Cond)) + "))";
+      OutStream << "def : Pat<\n\t" << Swapped << ",\n\t(" << TargetDefName
+                << " " << PatternDstOps << ")>;\n\n";
+      outs() << "Pattern for " << InstName << " [" << InstMnemonic << "]: "
+             << Swapped << '\n';
+      ++PatternGenNumPatternsGenerated;
+    }
+  }
 
+  const TargetLowering *TLI = MF.getSubtarget().getTargetLowering();
+  if (!MayLoad && !MayStore && !IsBranch && XLen == 32 &&
+      OutType == LLT::scalar(32)) {
+    auto Variants = roundedArithmeticPatternVariants(Node.get());
+    auto Rotates = rotatePatternVariants(Node.get());
+    Variants.insert(Variants.end(), Rotates.begin(), Rotates.end());
+    if (TLI->isOperationLegal(ISD::SMIN, MVT::i32) &&
+        TLI->isOperationLegal(ISD::SMAX, MVT::i32)) {
+      auto Clamps = clampPatternVariants(Node.get());
+      Variants.insert(Variants.end(), Clamps.begin(), Clamps.end());
+    }
+    for (const std::string &Variant : Variants) {
+      OutStream << "def : Pat<\n\t(" << lltToString(OutType) << " "
+                << Variant << "),\n\t(" << TargetDefName << " "
+                << PatternDstOps << ")>;\n\n";
+      outs() << "Pattern for " << InstName << " [" << InstMnemonic
+             << "]: " << Variant << '\n';
+      ++PatternGenNumPatternsGenerated;
+    }
+  }
+
+  if (!HasSideEffects && !MayLoad && !MayStore && !IsBranch && XLen == 32 &&
+      OutType == LLT::scalar(32)) {
+    auto Scalar = scalarPattern(Node.get());
+    StringSet<> RequiredInputs;
+    std::function<void(const patterngen::ScalarPattern &, StringSet<> &)>
+        CollectInputs =
+            [&](const patterngen::ScalarPattern &N, StringSet<> &Names) {
+              if (N.IsInput)
+                Names.insert(N.Op);
+              for (const auto &A : N.Args)
+                CollectInputs(A, Names);
+            };
+    CollectInputs(Scalar, RequiredInputs);
+    std::string Original = Scalar.str();
+    StringSet<> Seen;
+    Seen.insert(Original);
+    // Promoted narrow arithmetic can have a different extraction/extension
+    // spelling from the symbolic source. Add one guarded alternate tree;
+    // do not enumerate independent choices at every node.
+    auto Promoted = patterngen::promotedNarrowScalarPattern(Scalar);
+    if (Promoted.str() != Original) {
+      OutStream << "let GISelShouldIgnore = 1 in def : Pat<\n\t(i32 "
+                << Promoted.str() << "),\n\t(" << TargetDefName << " "
+                << PatternDstOps << ")>;\n\n";
+      Seen.insert(Promoted.str());
+      ++PatternGenNumPatternsGenerated;
+    }
+    if (auto DAG = patterngen::combineScalarDAGPattern(Scalar, MF, true)) {
+      std::vector<patterngen::ScalarPattern> Variants = {*DAG};
+      Variants.push_back(patterngen::normalizeScalarAndMasks(
+          patterngen::distributeScalarAnd(*DAG)));
+      std::function<bool(const patterngen::ScalarPattern &, StringRef)> HasOp =
+          [&](const patterngen::ScalarPattern &N, StringRef Op) {
+            return N.Op == Op || llvm::any_of(N.Args, [&](const auto &A) {
+                     return HasOp(A, Op);
+                   });
+          };
+      auto Fields = Variants;
+      for (const auto &V : Fields)
+        if (!HasOp(V, "riscv_selectcc") &&
+            (RequiredInputs.size() > 1 || HasOp(V, "setcc"))) {
+          auto Orders = patterngen::scalarWordFieldOrders(V);
+          Variants.insert(Variants.end(), Orders.begin(), Orders.end());
+        }
+      for (const auto &V : Variants) {
+        if (V.Args.empty() || patterngen::scalarVariantExpansionCost(V) >
+                                  MaxCanonicalCommutativeNodes)
+          continue;
+        StringSet<> PresentInputs;
+        CollectInputs(V, PresentInputs);
+        if (llvm::any_of(RequiredInputs, [&](const auto &I) {
+              return !PresentInputs.contains(I.getKey());
+            }))
+          continue;
+        std::string Pattern = V.str();
+        if (!Seen.insert(Pattern).second)
+          continue;
+        OutStream << "let GISelShouldIgnore = 1 in def : Pat<\n\t(i32 "
+                  << Pattern << "),\n\t(" << TargetDefName << " "
+                  << PatternDstOps << ")>;\n\n";
+        ++PatternGenNumPatternsGenerated;
+      }
+    }
+  }
+
+  Generated = true;
   return true;
 }

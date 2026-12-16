@@ -621,9 +621,27 @@ RISCVTTIImpl::getShuffleCost(TTI::ShuffleKind Kind, VectorType *DstTy,
   Kind = improveShuffleKindFromMask(Kind, Mask, SrcTy, Index, SubTp);
   std::pair<InstructionCost, MVT> LT = getTypeLegalizationCost(SrcTy);
 
-  if (ST->hasGPR32V()) {
-    return 1; // placeholder
+  // Packed splats either fold into a scalar-broadcast comparison or use
+  // the scalar shift/or fallback. Do not make unrelated shuffles cheap.
+  if (ST->hasGPR32VCmp() && !ST->is64Bit() &&
+      !ST->hasVInstructions() && Kind == TTI::SK_Broadcast && Index == 0 &&
+      DstTy == SrcTy && DstTy->getPrimitiveSizeInBits() == 32 &&
+      (DstTy->getScalarSizeInBits() == 8 ||
+       DstTy->getScalarSizeInBits() == 16)) {
+    if (CxtI && CxtI->hasOneUse()) {
+      auto *Cmp = dyn_cast<ICmpInst>(*CxtI->user_begin());
+      if (Cmp && Cmp->hasOneUse()) {
+        auto *Ext = dyn_cast<SExtInst>(*Cmp->user_begin());
+        if (Ext && Ext->getType() == DstTy)
+          return 0;
+      }
+    }
+    return DstTy->getScalarSizeInBits() == 8 ? 7 : 3;
   }
+
+  if (ST->hasGPR32V() && !ST->hasVInstructions())
+    return BaseT::getShuffleCost(Kind, DstTy, SrcTy, Mask, CostKind, Index,
+                                 SubTp, Args, CxtI);
 
   // First, handle cases where having a fixed length vector enables us to
   // give a more accurate cost than falling back to generic scalable codegen.
@@ -935,6 +953,11 @@ InstructionCost RISCVTTIImpl::getScalarizationOverhead(
     ArrayRef<Value *> VL) const {
   if (isa<ScalableVectorType>(Ty))
     return InstructionCost::getInvalid();
+
+  // GPR32V has no RVV container type or vslide-based build-vector sequence.
+  if (ST->hasGPR32V() && !ST->hasVInstructions())
+    return BaseT::getScalarizationOverhead(Ty, DemandedElts, Insert, Extract,
+                                           CostKind, ForPoisonSrc, VL);
 
   // A build_vector (which is m1 sized or smaller) can be done in no
   // worse than one vslide1down.vx per element in the type.  We could
@@ -1514,6 +1537,29 @@ InstructionCost RISCVTTIImpl::getCastInstrCost(unsigned Opcode, Type *Dst,
                                                TTI::CastContextHint CCH,
                                                TTI::TargetCostKind CostKind,
                                                const Instruction *I) const {
+  // A packed vector and i32 occupy the same physical register.
+  if (Opcode == Instruction::BitCast && ST->hasGPR32V() &&
+      !ST->is64Bit() && !ST->hasVInstructions()) {
+    auto IsPacked = [](Type *Ty) {
+      auto *VT = dyn_cast<FixedVectorType>(Ty);
+      return VT && VT->getPrimitiveSizeInBits() == 32 &&
+             (VT->getScalarSizeInBits() == 8 ||
+              VT->getScalarSizeInBits() == 16);
+    };
+    if ((Src->isIntegerTy(32) && IsPacked(Dst)) ||
+        (Dst->isIntegerTy(32) && IsPacked(Src)))
+      return 0;
+  }
+  if (Opcode == Instruction::SExt && ST->hasGPR32VCmp() &&
+      !ST->is64Bit() && !ST->hasVInstructions() && I &&
+      isa<ICmpInst>(I->getOperand(0))) {
+    auto *S = dyn_cast<FixedVectorType>(Src);
+    auto *D = dyn_cast<FixedVectorType>(Dst);
+    if (S && D && S->getNumElements() == D->getNumElements() &&
+        S->getScalarSizeInBits() == 1 && D->getPrimitiveSizeInBits() == 32 &&
+        (D->getScalarSizeInBits() == 8 || D->getScalarSizeInBits() == 16))
+      return 0;
+  }
   bool IsVectorType = isa<VectorType>(Dst) && isa<VectorType>(Src);
   if (!IsVectorType)
     return BaseT::getCastInstrCost(Opcode, Dst, Src, CCH, CostKind, I);
@@ -2000,6 +2046,13 @@ InstructionCost RISCVTTIImpl::getMemoryOpCost(unsigned Opcode, Type *Src,
                                               TTI::OperandValueInfo OpInfo,
                                               const Instruction *I) const {
   EVT VT = TLI->getValueType(DL, Src, true);
+  // Packed memory uses a scalar word. Account for splitting unaligned
+  // transfers when the scalar target cannot execute them directly.
+  if (ST->hasGPR32V() && !ST->hasVInstructions() &&
+      (VT == MVT::v4i8 || VT == MVT::v2i16) && Alignment < Align(4) &&
+      !ST->enableUnalignedScalarMem())
+    return Alignment >= Align(2) ? 3 : 7;
+
   // Type legalization can't handle structs
   if (VT == MVT::Other || ST->hasGPR32V())
     return BaseT::getMemoryOpCost(Opcode, Src, Alignment, AddressSpace,
@@ -2042,6 +2095,13 @@ InstructionCost RISCVTTIImpl::getCmpSelInstrCost(
     unsigned Opcode, Type *ValTy, Type *CondTy, CmpInst::Predicate VecPred,
     TTI::TargetCostKind CostKind, TTI::OperandValueInfo Op1Info,
     TTI::OperandValueInfo Op2Info, const Instruction *I) const {
+  if (Opcode == Instruction::ICmp && ST->hasGPR32VCmp() &&
+      ST->hasGPR32V() && !ST->is64Bit() && !ST->hasVInstructions()) {
+    if (auto *VT = dyn_cast<FixedVectorType>(ValTy);
+        VT && VT->getPrimitiveSizeInBits() == 32 &&
+        (VT->getScalarSizeInBits() == 8 || VT->getScalarSizeInBits() == 16))
+      return 1;
+  }
   if (CostKind != TTI::TCK_RecipThroughput)
     return BaseT::getCmpSelInstrCost(Opcode, ValTy, CondTy, VecPred, CostKind,
                                      Op1Info, Op2Info, I);
@@ -2213,6 +2273,30 @@ InstructionCost RISCVTTIImpl::getVectorInstrCost(unsigned Opcode, Type *Val,
                                                  const Value *Op0,
                                                  const Value *Op1) const {
   assert(Val->isVectorTy() && "This must be a vector type");
+
+  // Estimate scalar packing/unpacking instructions; GPR32V has no RVV slides.
+  if (ST->hasGPR32V() && !ST->hasVInstructions() && isa<FixedVectorType>(Val)) {
+    auto *VT = cast<FixedVectorType>(Val);
+    if (VT->getPrimitiveSizeInBits() == 32 &&
+        (VT->getScalarSizeInBits() == 8 || VT->getScalarSizeInBits() == 16)) {
+      if (Opcode == Instruction::ExtractElement) {
+        if (Index == -1U)
+          return 4; // Compute shift, shift word, and isolate the lane.
+        unsigned Bits = VT->getScalarSizeInBits();
+        if (Index == VT->getNumElements() - 1)
+          return 1; // The top lane only needs a right shift.
+        return Bits == 8 && Index == 0 ? 1 : 2;
+      }
+      // Inserting into lane zero of poison only exposes the scalar low bits;
+      // the other lanes impose no constraints and need no masking/merging.
+      if (Opcode == Instruction::InsertElement && Index == 0 && Op0 &&
+          isa<PoisonValue>(Op0) && !ST->is64Bit())
+        return 0;
+      if (Opcode == Instruction::InsertElement)
+        return Index == -1U ? 10 : 6;
+    }
+    return BaseT::getVectorInstrCost(Opcode, Val, CostKind, Index, Op0, Op1);
+  }
 
   if (Opcode != Instruction::ExtractElement &&
       Opcode != Instruction::InsertElement)

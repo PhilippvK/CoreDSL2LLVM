@@ -23,6 +23,8 @@ add_llvm_unittest(GlobalISelTests
   MachineIRBuilderTest.cpp
   GISelMITest.cpp
   PatternMatchTest.cpp
+  ScalarPatternCanonicalizationTest.cpp
+  ScalarDAGPatternTest.cpp
   KnownBitsTest.cpp
   KnownFPClassTest.cpp
   KnownBitsVectorTest.cpp

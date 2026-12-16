@@ -1,0 +1,34 @@
+// REQUIRES: riscv-registered-target
+// RUN: pattern-gen %s -o %t.td --mattr=+m,+seal5-minmax32,+seal5-rotate32 --skip-formats
+// RUN: FileCheck %s --input-file=%t.td
+// RUN: FileCheck %s --check-prefix=COUNT --input-file=%t.td
+// Unknown bound ordering cannot justify reversing a clamp.
+// CHECK-NOT: (smax (smin
+// CHECK: def UNORDERED_CLAMP_
+// CHECK: def : Pat<
+// CHECK: (smin
+// CHECK: (UNORDERED_CLAMP_
+// CHECK-NOT: (smax (smin
+// COUNT-COUNT-1: def : Pat<
+// COUNT-NOT: def : Pat<
+InstructionSet GuardRegression {
+    instructions {
+UNORDERED_CLAMP [[has_side_effects]] [[llvm_instr="UNORDERED_CLAMP"]] {
+            operands: {
+                unsigned<5> rd [[is_reg]] [[out]];
+                unsigned<5> rs1 [[is_reg]] [[in]];
+                unsigned<5> rs2 [[is_reg]] [[in]];
+            }
+            encoding: 7'b0100000 :: rs2[4:0] :: rs1[4:0] :: 3'b011 :: rd[4:0] :: 7'b0101011;
+            assembly: {"seal5.cv.ror", "{name(rd)}, {name(rs1)}, {name(rs2)}"};
+            behavior: {
+                signed<32> value = (signed<32>)X[rs1];
+                signed<32> lower = (signed<32>)X[rs2];
+                if (value < lower) { value = lower; }
+                if (value > 7) { value = 7; }
+                X[rd] = (unsigned<32>)value;
+            }
+        }
+
+    }
+}

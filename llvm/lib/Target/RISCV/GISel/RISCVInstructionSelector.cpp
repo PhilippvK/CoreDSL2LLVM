@@ -49,6 +49,32 @@ public:
                BlockFrequencyInfo *BFI) override {
     InstructionSelector::setupMF(MF, VT, CoverageInfo, PSI, BFI);
     MRI = &MF.getRegInfo();
+    // Expose integer address arithmetic before selecting its memory users.
+    // Preserve pointer-typed uses through copies so native fallback stays valid.
+    for (MachineBasicBlock &MBB : MF) {
+      for (MachineInstr &MI : make_early_inc_range(MBB)) {
+        if (MI.getOpcode() == TargetOpcode::G_INTTOPTR ||
+            MI.getOpcode() == TargetOpcode::G_PTRTOINT) {
+          selectCopy(MI);
+          continue;
+        }
+        if (MI.getOpcode() != TargetOpcode::G_PTR_ADD)
+          continue;
+        // Keep immediate offsets available to native base+offset folding.
+        if (getIConstantVRegValWithLookThrough(MI.getOperand(2).getReg(),
+                                              *MRI))
+          continue;
+
+        Register Ptr = MI.getOperand(0).getReg();
+        Register Int = MRI->createGenericVirtualRegister(LLT::scalar(STI.getXLen()));
+        MRI->setRegBank(Int, RBI.getRegBank(RISCV::GPRBRegBankID));
+        MI.getOperand(0).setReg(Int);
+        MachineIRBuilder MIB(MI);
+        preISelLower(MI, MIB);
+        BuildMI(MBB, std::next(MI.getIterator()), MI.getDebugLoc(),
+                TII.get(TargetOpcode::COPY), Ptr).addReg(Int);
+      }
+    }
   }
 
   static const char *getName() { return DEBUG_TYPE; }
@@ -866,6 +892,39 @@ bool RISCVInstructionSelector::replacePtrWithInt(MachineOperand &Op,
 void RISCVInstructionSelector::preISelLower(MachineInstr &MI,
                                             MachineIRBuilder &MIB) {
   switch (MI.getOpcode()) {
+  case TargetOpcode::G_STORE: {
+    Register Value = MI.getOperand(0).getReg();
+    LLT ValueTy = MRI->getType(Value);
+    LLT XLenTy = LLT::scalar(STI.getXLen());
+    if (!ValueTy.isScalar() || ValueTy.getSizeInBits() >= STI.getXLen() ||
+        !isRegInGprb(Value))
+      break;
+
+    // Ordinary truncstore patterns consume an XLEN register. Only the low
+    // memory-width bits are observable, so reusing a truncation's input or
+    // extending an otherwise narrow value preserves the stored value.
+    MachineInstr *Def = MRI->getVRegDef(Value);
+    if (Def && Def->getOpcode() == TargetOpcode::G_TRUNC &&
+        MRI->getType(Def->getOperand(1).getReg()) == XLenTy) {
+      Register Source = Def->getOperand(1).getReg();
+      MRI->clearKillFlags(Source);
+      MI.getOperand(0).setReg(Source);
+      MI.getOperand(0).setIsKill(false);
+      break;
+    }
+
+    Register Wide = MRI->createGenericVirtualRegister(XLenTy);
+    MRI->setRegBank(Wide, RBI.getRegBank(RISCV::GPRBRegBankID));
+    MachineInstr *Ext = BuildMI(*MI.getParent(), MI, MI.getDebugLoc(),
+                                TII.get(TargetOpcode::G_ANYEXT), Wide)
+                            .addReg(Value);
+    MI.getOperand(0).setReg(Wide);
+    bool Selected = select(*Ext);
+    assert(Selected && "failed to select scalar store extension");
+    (void)Selected;
+    break;
+  }
+
   case TargetOpcode::G_PTR_ADD: {
     Register DstReg = MI.getOperand(0).getReg();
     const LLT sXLen = LLT::scalar(STI.getXLen());
@@ -969,6 +1028,13 @@ void RISCVInstructionSelector::renderAddiPairImmLarge(MachineInstrBuilder &MIB,
 const TargetRegisterClass *RISCVInstructionSelector::getRegClassForTypeOnBank(
     LLT Ty, const RegisterBank &RB) const {
   if (RB.getID() == RISCV::GPRBRegBankID) {
+    if (STI.hasGPR32V() && !STI.is64Bit()) {
+      if (Ty == LLT::fixed_vector(4, 8))
+        return &RISCV::GPR32V4RegClass;
+      if (Ty == LLT::fixed_vector(2, 16))
+        return &RISCV::GPR32V2RegClass;
+    }
+
     if (Ty.getSizeInBits() <= 32 || (STI.is64Bit() && Ty.getSizeInBits() == 64))
       return &RISCV::GPRRegClass;
   }

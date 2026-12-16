@@ -42,8 +42,10 @@ static cl::opt<std::string>
     InputLanguage("x", cl::desc("Input language ('cdsl' or 'll')"),
                   cl::cat(ToolOptions));
 
-static cl::opt<bool> Force("f", cl::desc("Ignore parser errors."),
-                           cl::cat(ToolOptions));
+static cl::opt<bool> Force(
+    "f",
+    cl::desc("Allow incomplete output when some instruction patterns fail."),
+    cl::cat(ToolOptions));
 static cl::opt<bool> SkipFmt("skip-formats",
                              cl::desc("Skip tablegen formats step."),
                              cl::cat(ToolOptions));
@@ -65,9 +67,14 @@ static cl::opt<bool> NoExtend(
 static cl::opt<int> XLen("riscv-xlen", cl::desc("RISC-V XLEN (32 or 64 bit)"),
                          cl::init(32), cl::cat(ToolOptions));
 
+static cl::opt<bool>
+    UseGISelTable("gisel-table",
+                  cl::desc("Use GISel Table pattern backend (experimental)"),
+                  cl::init(false), cl::cat(ToolOptions));
+
 // Determine optimization level.
 static cl::opt<char>
-    OptLevel("O",
+    OptLevel("O", cl::Prefix,
              cl::desc("Optimization level. [-O0, -O1, -O2, or -O3] "
                       "(default = '-O3')"),
              cl::cat(ToolOptions), cl::init('3'));
@@ -95,6 +102,7 @@ static auto getOutStreams(std::string SrcPath, std::string DestPath,
   std::string IrPath = "/dev/null";
   std::string FmtPath = "/dev/null";
   std::string PatPath = "/dev/null";
+  std::string TabPath = "/dev/null";
   if (EmitLL) {
     IrPath = BasePath.string() + ".ll";
   }
@@ -103,10 +111,12 @@ static auto getOutStreams(std::string SrcPath, std::string DestPath,
   }
   if (!SkipPat) {
     PatPath = BasePath.string() + NewExt;
+    if (UseGISelTable)
+      TabPath = BasePath.string() + ".inc";
   }
 
   return std::make_tuple(std::ofstream(IrPath), std::ofstream(FmtPath),
-                         std::ofstream(PatPath));
+                         std::ofstream(PatPath), std::ofstream(TabPath));
 }
 
 int main(int argc, char **argv) {
@@ -122,7 +132,7 @@ int main(int argc, char **argv) {
     std::string OutName = OutputFilename;
     if (InputFilenames.size() > 1 || !fs::path{OutName}.has_filename())
       OutName += fs::path{InputFilename}.stem();
-    auto [irOut, formatOut, patternOut] =
+    auto [irOut, formatOut, patternOut, tableOut] =
         getOutStreams(InputFilename, OutName, true);
 
     TokenStream Ts(InputFilename.c_str());
@@ -153,12 +163,16 @@ int main(int argc, char **argv) {
     case '3':
       Opt = llvm::CodeGenOptLevel::Aggressive;
       break;
+    default:
+      errs() << "Invalid optimization level: expected 0, 1, 2, or 3\n";
+      return 1;
     }
 
     PGArgsStruct Args{.Mattr = "",
                       .OptLevel = Opt,
                       .Predicates = Predicates,
                       .Is64Bit = (XLen == 64),
+                      .GISelTableBackend = UseGISelTable.getValue(),
                       .DumpMIR = PrintMIR.getValue()};
 
     optimizeBehavior(Mod.get(), Instrs, irOut, Args);
@@ -172,7 +186,7 @@ int main(int argc, char **argv) {
       PrintInstrsAsTableGen(Instrs, formatOut);
 
     if (!SkipPat)
-      if (generatePatterns(Mod.get(), Instrs, patternOut, Args))
+      if (generatePatterns(Mod.get(), Instrs, patternOut, tableOut, Args) && !Force)
         return -1;
   }
   // If statistics were requested, print them out now.

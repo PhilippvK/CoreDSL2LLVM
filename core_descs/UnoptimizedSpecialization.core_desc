@@ -1,0 +1,25 @@
+// RUN: not pattern-gen %s -O0 --mattr=+m --skip-formats -o %t.td 2>&1 | FileCheck %s
+// CHECK: implementation/helper function without instruction definition
+InstructionSet XCoreVAlu {
+    instructions {
+        SEAL5_CV_CLIP [[has_side_effects]] [[llvm_instr="SEAL5_CV_CLIP"]] {
+            operands: {
+                unsigned<5> rd [[is_reg]] [[out]];
+                unsigned<5> rs1 [[is_reg]] [[in]];
+                unsigned<5> Iuimm5 [[is_imm]] [[in]] [[is_unroll_imm]] [[llvm_type=seal5_uimm5]];
+            }
+            encoding: 7'b0111000 :: Iuimm5[4:0] :: rs1[4:0] :: 3'b011 :: rd[4:0] :: 7'b0101011;
+            assembly: {"seal5.cv.clip", "{name(rd)}, {name(rs1)}, {Iuimm5}"};
+            behavior: {
+                {
+                    {
+                        signed<32> a = (signed<32>)((Iuimm5) ? (-(((unsigned<32>)(1)) << ((Iuimm5) - (1)))) : (-1));
+                        signed<32> b = (signed<32>)((Iuimm5) ? ((((unsigned<32>)(1)) << ((Iuimm5) - (1))) - (1)) : (0));
+                        signed<32> value = (((signed)(X[rs1])) < (a)) ? (a) : ((signed)(X[rs1]));
+                        X[rd] = (unsigned<32>)(((value) > (b)) ? (b) : (value));
+                    }
+                }
+            }
+        }
+    }
+}

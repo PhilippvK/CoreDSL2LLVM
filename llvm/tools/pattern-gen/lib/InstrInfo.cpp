@@ -1,4 +1,6 @@
 #include "InstrInfo.hpp"
+#include <algorithm>
+#include <set>
 #include <sstream>
 #include <algorithm>
 
@@ -14,12 +16,18 @@ std::string EncodingToTablgen(CDSLInstr const& instr)
     s << "class RVInst_" << InstNameO << "<dag outs, dag ins>"
       << " : " << base << "<outs, ins, \"" << instr.mnemonic << "\", \"" << instr.argString << "\", [], InstFormatOther> {\n";
 
-    for (auto const& f : instr.fields)
-        if (f.type & (CDSLInstr::FieldType::NON_CONST))
-        {
-            int len = f.len;
-            s << "\tbits<" << len << "> " << f.ident << ";\n";
-        }
+  if (instr.hasProperty(CDSLInstr::MAY_LOAD))
+    s << "\tlet mayLoad = 1;\n";
+  if (instr.hasProperty(CDSLInstr::MAY_STORE))
+    s << "\tlet mayStore = 1;\n";
+  if (instr.hasProperty(CDSLInstr::HAS_SIDE_EFFECTS))
+    s << "\tlet hasSideEffects = 1;\n";
+
+  for (auto const &f : instr.fields)
+    if (f.type & (CDSLInstr::FieldType::NON_CONST)) {
+      int len = f.len;
+      s << "\tbits<" << len << "> " << f.ident << ";\n";
+    }
 
     for (auto const& f : instr.frags)
     {
@@ -37,8 +45,15 @@ std::string EncodingToTablgen(CDSLInstr const& instr)
     return s.str();
 }
 
-void PrintInstrsAsTableGen (std::vector<CDSLInstr> const& instrs, std::ostream& ostream)
-{
-    for (auto const& instr : instrs)
-        ostream << EncodingToTablgen(instr) << '\n';
+void PrintInstrsAsTableGen(std::vector<CDSLInstr> const &instrs,
+                           std::ostream &ostream) {
+  std::set<std::string> emitted;
+  for (auto const &instr : instrs) {
+    std::string targetName =
+        instr.llvm_instr.empty() ? instr.name : instr.llvm_instr;
+
+    if (!emitted.insert(targetName).second)
+      continue;
+    ostream << EncodingToTablgen(instr) << '\n';
+  }
 }

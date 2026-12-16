@@ -8,10 +8,12 @@ more aggressively directly.
 #include "../lib/Target/RISCV/RISCVISelDAGToDAG.h"
 #include "../lib/Target/RISCV/RISCVTargetMachine.h"
 #include "PatternGen.hpp"
+#include "PackedLaneStores.h"
 #include "llvm/Analysis/CGSCCPassManager.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/CodeGen/GlobalISel/CSEInfo.h"
 #include "llvm/CodeGen/CommandFlags.h"
 #include "llvm/CodeGen/FunctionLoweringInfo.h"
@@ -436,6 +438,86 @@ public:
   }
 };
 
+// SLP sometimes packs the boolean results of scalar comparisons without
+// packing their operands, especially for a shared broadcast operand. Recover
+// the vector operation before legalization rather than matching expanded lanes.
+static bool combinePackedCompareLanes(Module &M) {
+  bool Changed = false;
+  const DataLayout &DL = M.getDataLayout();
+  SmallVector<SExtInst *, 8> Extensions;
+  for (auto &F : M)
+    for (auto &BB : F)
+      for (auto &I : BB)
+        if (auto *Ext = dyn_cast<SExtInst>(&I))
+          Extensions.push_back(Ext);
+  for (auto *Ext : Extensions) {
+    auto *DstTy = dyn_cast<FixedVectorType>(Ext->getType());
+    if (!DstTy || DstTy->getPrimitiveSizeInBits() != 32 ||
+        (DstTy->getScalarSizeInBits() != 8 && DstTy->getScalarSizeInBits() != 16))
+      continue;
+    unsigned N = DstTy->getNumElements();
+    SmallVector<ICmpInst *, 4> Comparisons(N, nullptr);
+    Value *V = Ext->getOperand(0);
+    bool Valid = true;
+    for (unsigned I = 0; I < N; ++I) {
+      auto *Insert = dyn_cast<InsertElementInst>(V);
+      auto *Index = Insert ? dyn_cast<ConstantInt>(Insert->getOperand(2)) : nullptr;
+      auto *Cmp = Insert ? dyn_cast<ICmpInst>(Insert->getOperand(1)) : nullptr;
+      if (!Index || Index->getZExtValue() >= N || !Cmp ||
+          Comparisons[Index->getZExtValue()] ||
+          Cmp->getOperand(0)->getType() != DstTy->getElementType()) {
+        Valid = false;
+        break;
+      }
+      Comparisons[Index->getZExtValue()] = Cmp;
+      V = Insert->getOperand(0);
+    }
+    if (!Valid || !isa<UndefValue>(V))
+      continue;
+    auto Pred = Comparisons[0]->getPredicate();
+    if (llvm::any_of(Comparisons, [&](auto *C) { return C->getPredicate() != Pred; }))
+      continue;
+    IRBuilder<> B(Ext);
+    auto Pack = [&](unsigned Operand) -> Value * {
+      SmallVector<Value *, 4> Values;
+      for (auto *Cmp : Comparisons)
+        Values.push_back(Cmp->getOperand(Operand));
+      if (llvm::all_of(Values, [&](Value *X) { return X == Values[0]; })) {
+        Changed = true;
+        return B.CreateVectorSplat(N, Values[0]);
+      }
+      auto *First = dyn_cast<LoadInst>(Values[0]);
+      if (!First || First->isVolatile() || First->isAtomic() ||
+          First->getParent() != Ext->getParent())
+        return nullptr;
+      int64_t Start = 0;
+      Value *Base = GetPointerBaseWithConstantOffset(First->getPointerOperand(), Start, DL);
+      Instruction *Earliest = First;
+      for (unsigned I = 0; I < N; ++I) {
+        auto *Load = dyn_cast<LoadInst>(Values[I]);
+        int64_t Offset = 0;
+        if (!Load || Load->isVolatile() || Load->isAtomic() ||
+            Load->getParent() != Ext->getParent() || !Load->comesBefore(Ext) ||
+            GetPointerBaseWithConstantOffset(Load->getPointerOperand(), Offset, DL) != Base ||
+            Offset != Start + int64_t(I * DstTy->getScalarSizeInBits() / 8))
+          return nullptr;
+        if (Load->comesBefore(Earliest))
+          Earliest = Load;
+      }
+      // Moving the reads to Ext is safe only if nothing can change memory.
+      for (auto It = Earliest->getIterator(); &*It != Ext; ++It)
+        if (It->mayWriteToMemory() || It->mayHaveSideEffects())
+          return nullptr;
+      Changed = true;
+      return B.CreateAlignedLoad(DstTy, First->getPointerOperand(), First->getAlign());
+    };
+    Value *A = Pack(0), *C = Pack(1);
+    if (A && C)
+      Ext->setOperand(0, B.CreateICmp(Pred, A, C));
+  }
+  return Changed;
+}
+
 void optimizeModule(llvm::TargetMachine *Machine, llvm::Module *Mod,
                     llvm::CodeGenOptLevel OptLevel) {
   Mod->setTargetTriple(Machine->getTargetTriple());
@@ -463,12 +545,44 @@ void optimizeModule(llvm::TargetMachine *Machine, llvm::Module *Mod,
   PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
 
   // Create the pass manager.
-  // This one corresponds to a typical -O2 optimization pipeline.
-  ModulePassManager MPM =
-      PB.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O3);
+  // Honor the requested IR optimization level; legalization still runs later.
+  auto Level = llvm::OptimizationLevel::O3;
+  if (OptLevel == CodeGenOptLevel::None)
+    Level = llvm::OptimizationLevel::O0;
+  else if (OptLevel == CodeGenOptLevel::Less)
+    Level = llvm::OptimizationLevel::O1;
+  else if (OptLevel == CodeGenOptLevel::Default)
+    Level = llvm::OptimizationLevel::O2;
+  ModulePassManager MPM = OptLevel == CodeGenOptLevel::None
+      ? PB.buildO0DefaultPipeline(Level)
+      : PB.buildPerModuleDefaultPipeline(Level);
 
   // Optimize the IR!
   MPM.run(*Mod, MAM);
+
+  SmallVector<StringRef, 16> Features;
+  Machine->getTargetFeatureString().split(Features, ',');
+  bool Packed = false;
+  for (StringRef Feature : Features) {
+    if (Feature == "+gpr32v")
+      Packed = true;
+    if (Feature == "-gpr32v")
+      Packed = false;
+  }
+  bool Changed = false;
+  if (Packed && Machine->getTargetTriple().isRISCV32())
+    Changed |= combinePackedHalfwordStores(*Mod);
+  if (Machine->getTargetFeatureString().contains("+gpr32v-cmp") &&
+      !Machine->getTargetFeatureString().contains("-gpr32v-cmp") &&
+      Machine->getTargetTriple().isRISCV32())
+    Changed |= combinePackedCompareLanes(*Mod);
+  if (Changed) {
+    MAM.invalidate(*Mod, PreservedAnalyses::none());
+    auto Cleanup = OptLevel == CodeGenOptLevel::None
+        ? PB.buildO0DefaultPipeline(Level)
+        : PB.buildPerModuleDefaultPipeline(Level);
+    Cleanup.run(*Mod, MAM);
+  }
 }
 
 static void setOptions() {
@@ -486,6 +600,13 @@ std::unique_ptr<TargetMachine> getTargetMachine(bool Is64Bit,
   TargetOptions Options = codegen::InitTargetOptionsFromCodeGenFlags(TheTriple);
   std::string CPUStr = codegen::getCPUStr(),
               FeaturesStr = codegen::getFeaturesStr() + Mattr;
+  // The analysis target models candidate instructions before their ISA exists.
+  // Final backends instead enable each operation through the generated feature.
+  if (FeaturesStr.find("+gpr32v") != std::string::npos) {
+    FeaturesStr += ",+gpr32v-add,+gpr32v-sub";
+    if (FeaturesStr.find("-gpr32v-cmp") == std::string::npos)
+      FeaturesStr += ",+gpr32v-cmp";
+  }
 
   auto MAttrs = codegen::getMAttrs();
 
